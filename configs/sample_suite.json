@@ -1,0 +1,77 @@
+{
+  "out_dir": "./output/gen_suite",
+  "defaults": {
+    "dtype": "bfloat16",
+    "device": "cpu",
+    "seed": 42,
+    "export_format": "pt"
+  },
+  "cases": [
+    {
+      "name": "01_dpsk_swiglu_heavy_tail",
+      "preset": "dpsk_swiglu_act",
+      "shape": [1024, 2304],
+      "pack_mxfp8": true,
+      "quant_axis": -1
+    },
+    {
+      "name": "02_dpsk_moe_tiny_grad",
+      "preset": "dpsk_moe_grad",
+      "shape": [1024, 4608],
+      "pack_mxfp8": true,
+      "quant_axis": -2
+    },
+    {
+      "name": "03_qwen_attn_channel_outliers",
+      "preset": "qwen_attn_act",
+      "shape": [512, 2048],
+      "export_format": "npy"
+    },
+    {
+      "name": "04_qwen_sft_prompt_masked_grad",
+      "preset": "qwen_sft_grad",
+      "shape": [512, 2048]
+    },
+    {
+      "name": "05_custom_col_gradient_and_row_outliers",
+      "mode": "parametric",
+      "dist": "student_t",
+      "shape": [512, 2048],
+      "rms": 0.25,
+      "df": 3.5,
+      "col_scale_mode": "outlier_cols",
+      "col_outlier_ratio": 0.02,
+      "col_outlier_mult": 20.0,
+      "outlier_mode": "row",
+      "outlier_count": 4,
+      "outlier_mult": 12.0,
+      "outlier_sign": "both",
+      "pack_mxfp8": true
+    },
+    {
+      "name": "06_bf16_hardware_edge",
+      "preset": "bf16_edge",
+      "shape": [512, 1024],
+      "dtype": "bfloat16"
+    },
+    {
+      "name": "07_mxfp8_e8m0_clip_edge",
+      "preset": "mxfp8_e8m0_boundary",
+      "shape": [512, 2048],
+      "pack_mxfp8": true
+    },
+    {
+      "name": "08_moe_unaligned_groups",
+      "preset": "moe_unaligned_groups",
+      "shape": [512, 2304],
+      "pack_mxfp8": true,
+      "quant_axis": 0
+    },
+    {
+      "name": "09_matmul_cancel_pair",
+      "preset": "cancel_pair",
+      "shape": [128, 1024, 128],
+      "dtype": "bfloat16"
+    }
+  ]
+}

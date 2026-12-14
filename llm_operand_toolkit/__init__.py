@@ -1,0 +1,71 @@
+"""General-purpose LLM BF16/MXFP8 operand characterization, cross-model comparison, and synthetic data toolkit."""
+
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+from .adapters import CtlabManifestAdapter, DeepSeekV41Adapter, GenericDirAdapter, detect_adapter
+from .comparator import compare_profile_dbs, write_comparison_outputs
+from .presets import BASE_DISTRIBUTIONS, PRESETS, get_preset, list_presets
+
+__version__ = "2.0.0"
+
+_LAZY_EXPORTS = {
+    "OperandGenerator": (".generator", "OperandGenerator"),
+    "inject_outliers": (".generator", "inject_outliers"),
+    "parse_shape": (".generator", "parse_shape"),
+    "run_batch_config": (".generator", "run_batch_config"),
+    "FP8_SPECS": (".metrics", "FP8_SPECS"),
+    "Q_GRID_CORE": (".metrics", "Q_GRID_CORE"),
+    "Q_GRID_STRUCT": (".metrics", "Q_GRID_STRUCT"),
+    "align_marginal_quantiles": (".metrics", "align_marginal_quantiles"),
+    "classify_distribution_tags": (".metrics", "classify_distribution_tags"),
+    "compute_e8m0_codes": (".metrics", "compute_e8m0_codes"),
+    "eval_bf16_metrics": (".metrics", "eval_bf16_metrics"),
+    "eval_mxfp8_axis_metrics": (".metrics", "eval_mxfp8_axis_metrics"),
+    "expand_ascend_e8m0_scale": (".metrics", "expand_ascend_e8m0_scale"),
+    "fast_quantiles": (".metrics", "fast_quantiles"),
+    "pack_ascend_mxfp8": (".metrics", "pack_ascend_mxfp8"),
+    "sample_empirical_cdf": (".metrics", "sample_empirical_cdf"),
+    "wasserstein_1d": (".metrics", "wasserstein_1d"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        mod_name, attr_name = _LAZY_EXPORTS[name]
+        mod = importlib.import_module(mod_name, __name__)
+        return getattr(mod, attr_name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = [
+    "BASE_DISTRIBUTIONS",
+    "CtlabManifestAdapter",
+    "DeepSeekV41Adapter",
+    "FP8_SPECS",
+    "GenericDirAdapter",
+    "OperandGenerator",
+    "PRESETS",
+    "Q_GRID_CORE",
+    "Q_GRID_STRUCT",
+    "align_marginal_quantiles",
+    "classify_distribution_tags",
+    "compare_profile_dbs",
+    "compute_e8m0_codes",
+    "detect_adapter",
+    "eval_bf16_metrics",
+    "eval_mxfp8_axis_metrics",
+    "expand_ascend_e8m0_scale",
+    "fast_quantiles",
+    "get_preset",
+    "inject_outliers",
+    "list_presets",
+    "pack_ascend_mxfp8",
+    "parse_shape",
+    "run_batch_config",
+    "sample_empirical_cdf",
+    "wasserstein_1d",
+    "write_comparison_outputs",
+]

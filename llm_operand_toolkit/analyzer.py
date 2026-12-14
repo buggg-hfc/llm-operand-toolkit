@@ -1,0 +1,641 @@
+"""Unified multi-GPU LLM operand distribution analyzer (supports DeepSeek V4.1, Qwen ctlab, and generic dumps).
+
+Extracts global distribution statistics, directional (row/col/block-32) structure,
+BF16 precision metrics, bidirectional MXFP8 metrics, FP8-grid weight detection,
+MoE routing stats, and automatic distribution archetype tags.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import math
+import multiprocessing as mp
+import os
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import torch
+
+from .adapters import DeepSeekV41Adapter, detect_adapter
+from .metrics import (
+    FP8_SPECS,
+    Q_GRID_CORE,
+    Q_GRID_STRUCT,
+    classify_distribution_tags,
+    eval_bf16_metrics,
+    eval_mxfp8_axis_metrics,
+    fast_quantiles,
+)
+
+
+def _moments(x: torch.Tensor) -> Tuple[float, float, float, float]:
+    """Return ``(mean, std, skewness, excess_kurtosis)`` safely on an FP32 tensor."""
+    flat = x.reshape(-1).float()
+    flat = flat[torch.isfinite(flat)]
+    if flat.numel() == 0:
+        return 0.0, 0.0, 0.0, 0.0
+    mean = flat.mean()
+    diff = flat - mean
+    var = diff.pow(2).mean()
+    std = var.sqrt()
+    s = float(std.item())
+    if s < 1e-12:
+        return float(mean.item()), s, 0.0, 0.0
+    z = diff / std
+    skew = float(z.pow(3).mean().item())
+    kurt = float(z.pow(4).mean().item()) - 3.0
+    return float(mean.item()), s, skew, kurt
+
+
+def _two_level_log_scale(log_s: torch.Tensor, block_size: int = 32) -> Dict[str, Any]:
+    """Decompose log-scale ``[E, L]`` into 32-element block medians + local intra-block residuals."""
+    assert log_s.ndim == 2
+    E, L = log_s.shape
+    if L >= block_size:
+        n_blk = L // block_size
+        trimmed = log_s[:, : n_blk * block_size].reshape(E, n_blk, block_size)
+        blk_med = trimmed.median(dim=-1).values
+        local = trimmed - blk_med.unsqueeze(-1)
+        return {
+            "block_size": block_size,
+            "block_quantiles": [round(v, 6) for v in fast_quantiles(blk_med, Q_GRID_STRUCT)],
+            "local_quantiles": [round(v, 6) for v in fast_quantiles(local, Q_GRID_STRUCT)],
+        }
+    return {
+        "block_size": block_size,
+        "block_quantiles": [0.0 for _ in Q_GRID_STRUCT],
+        "local_quantiles": [round(v, 6) for v in fast_quantiles(log_s, Q_GRID_STRUCT)],
+    }
+
+
+def factorize_tensor(x_active: torch.Tensor, eps: float = 1e-12) -> Dict[str, Any]:
+    """2-level algebraic factorization: ``X = (Z * s_r) * s_c + b_c`` on ``[E, M, C]``."""
+    x_f = x_active.float()
+    orig_ndim = x_f.ndim
+    if orig_ndim == 1:
+        X = x_f.unsqueeze(0).unsqueeze(0)
+    elif orig_ndim == 2:
+        X = x_f.unsqueeze(0)
+    elif orig_ndim == 3:
+        X = x_f
+    else:
+        X = x_f.reshape(-1, x_f.shape[-2], x_f.shape[-1])
+
+    E, M, C = X.shape
+
+    col_is_zero = X.abs().amax(dim=-2) == 0
+    row_is_zero = X.abs().amax(dim=-1) == 0
+    zero_col_ratio = float(col_is_zero.float().mean().item())
+    zero_row_ratio = float(row_is_zero.float().mean().item())
+
+    zero_row_contiguous_ratio = 0.0
+    if E == 1 and M > 1:
+        rz = row_is_zero[0]
+        n_zr = int(rz.sum().item())
+        if n_zr >= 2:
+            adj_same = int((rz[:-1] & rz[1:]).sum().item())
+            zero_row_contiguous_ratio = adj_same / max(n_zr - 1, 1)
+
+    if E == 1 and 0 < int(row_is_zero[0].sum().item()) < M:
+        X_fit = X[:, ~row_is_zero[0], :]
+    else:
+        X_fit = X
+
+    E_f, M_f, _ = X_fit.shape
+    b_c = X_fit.mean(dim=-2, keepdim=True)
+    X_c = X_fit - b_c
+    s_c = X_c.pow(2).mean(dim=-2, keepdim=True).sqrt().clamp_min(eps)
+    b_c_norm = b_c / s_c
+    Y = X_c / s_c
+    s_r = Y.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(eps)
+    Z = Y / s_r
+
+    chan_absmax = X_fit.abs().amax(dim=-2).reshape(-1)
+    chan_rms = X_fit.pow(2).mean(dim=-2).sqrt().reshape(-1)
+    row_rms = X_fit.pow(2).mean(dim=-1).sqrt().reshape(-1)
+
+    chan_absmax_med = float(chan_absmax.median().item()) + eps
+    chan_rms_med = float(chan_rms.median().item()) + eps
+    row_rms_med = float(row_rms.median().item()) + eps
+
+    row0_scale_ratio = 1.0
+    if E_f == 1 and M_f > 1:
+        s_r_1d = s_r[0, :, 0]
+        row0_scale_ratio = float((s_r_1d[0] / s_r_1d.median().clamp_min(eps)).item())
+
+    z_mean, z_std, z_skew, z_kurt = _moments(Z)
+    g_mean, g_std, g_skew, g_kurt = _moments(X)
+    g_rms = float(X.pow(2).mean().sqrt().item())
+    g_min = float(X.min().item())
+    g_max = float(X.max().item())
+    g_absmax = max(abs(g_min), abs(g_max))
+    zero_ratio = float((X == 0).float().mean().item())
+    zero_ratio_active = float((X_fit == 0).float().mean().item())
+    near_zero_ratio = float((X.abs() < 1e-6).float().mean().item())
+    neg_ratio = float((X < 0).float().mean().item())
+    pos_neg_ratio = (max(g_max, 0.0) + eps) / (max(-g_min, 0.0) + eps)
+
+    z_abs = (X - g_mean).abs() / max(g_std, eps)
+    out_6s = float((z_abs > 6.0).float().mean().item())
+    out_10s = float((z_abs > 10.0).float().mean().item())
+
+    nz = X.reshape(-1)
+    nz = nz[(nz != 0) & torch.isfinite(nz)].abs()
+    if nz.numel() > 0:
+        exps = torch.floor(torch.log2(nz)).to(torch.int64)
+        uniq_e, cnt_e = torch.unique(exps, return_counts=True)
+        tot_e = int(cnt_e.sum().item())
+        exp_hist = {int(u.item()): round(float(c.item()) / tot_e, 6) for u, c in zip(uniq_e, cnt_e)}
+        exp_span = [int(uniq_e[0].item()), int(uniq_e[-1].item())]
+    else:
+        exp_hist, exp_span = {}, [0, 0]
+
+    expert_rms = X.pow(2).mean(dim=(-2, -1)).sqrt()
+    expert_rms_ratio = float((expert_rms.max() / expert_rms.min().clamp_min(eps)).item()) if E > 1 else 1.0
+
+    canon_shape = [int(E), int(M), int(C)] if orig_ndim == 3 else ([int(C)] if orig_ndim == 1 else [int(M), int(C)])
+
+    return {
+        "canonical_shape": canon_shape,
+        "global": {
+            "mean": round(g_mean, 8),
+            "std": round(g_std, 8),
+            "rms": round(g_rms, 8),
+            "min": round(g_min, 8),
+            "max": round(g_max, 8),
+            "absmax": round(g_absmax, 8),
+            "skewness": round(g_skew, 4),
+            "excess_kurtosis": round(g_kurt, 4),
+            "exact_zero_ratio": round(zero_ratio, 6),
+            "near_zero_ratio": round(near_zero_ratio, 6),
+            "zero_col_ratio": round(zero_col_ratio, 6),
+            "zero_row_ratio": round(zero_row_ratio, 6),
+            "neg_ratio": round(neg_ratio, 6),
+            "pos_neg_absmax_ratio": round(pos_neg_ratio, 4),
+            "outlier_6sigma_ratio": round(out_6s, 6),
+            "outlier_10sigma_ratio": round(out_10s, 6),
+            "exp_span": exp_span,
+            "exp_hist": exp_hist,
+            "summary_quantiles_p": [0.0001, 0.001, 0.01, 0.5, 0.99, 0.999, 0.9999, 1.0],
+            "summary_quantiles_v": [
+                round(v, 8)
+                for v in fast_quantiles(X, [0.0001, 0.001, 0.01, 0.5, 0.99, 0.999, 0.9999, 1.0])
+            ],
+        },
+        "structure": {
+            "chan_absmax_max_over_med": round(float(chan_absmax.max().item()) / chan_absmax_med, 4),
+            "chan_rms_max_over_med": round(float(chan_rms.max().item()) / chan_rms_med, 4),
+            "row_rms_max_over_med": round(float(row_rms.max().item()) / row_rms_med, 4),
+            "massive_row_5x_ratio": round(float((row_rms > 5.0 * row_rms_med).float().mean().item()), 6),
+            "row0_scale_ratio": round(row0_scale_ratio, 4),
+            "expert_rms_max_over_min": round(expert_rms_ratio, 4),
+        },
+        "generative_model": {
+            "q_grid_core": Q_GRID_CORE,
+            "q_grid_struct": Q_GRID_STRUCT,
+            "chan_log_scale": _two_level_log_scale(torch.log(s_c.squeeze(1)), block_size=32),
+            "chan_norm_bias_quantiles": [round(v, 6) for v in fast_quantiles(b_c_norm, Q_GRID_STRUCT)],
+            "row_log_scale": _two_level_log_scale(torch.log(s_r.squeeze(-1)), block_size=32),
+            "row0_scale_ratio": round(row0_scale_ratio, 4),
+            "z_core_quantiles": [round(v, 6) for v in fast_quantiles(Z, Q_GRID_CORE)],
+            "global_core_quantiles": [round(v, 8) for v in fast_quantiles(X_fit, Q_GRID_CORE)],
+            "z_stats": {
+                "mean": round(z_mean, 6),
+                "std": round(z_std, 6),
+                "skew": round(z_skew, 4),
+                "excess_kurtosis": round(z_kurt, 4),
+            },
+            "exact_zero_ratio": round(zero_ratio, 6),
+            "exact_zero_ratio_active": round(zero_ratio_active, 6),
+            "zero_col_ratio": round(zero_col_ratio, 6),
+            "zero_row_ratio": round(zero_row_ratio, 6),
+            "zero_row_contiguous_ratio": round(zero_row_contiguous_ratio, 4),
+        },
+    }
+
+
+def detect_fp8_grid_init(
+    x_active: torch.Tensor,
+    mxfp8_neg1: Dict[str, Any],
+    fp8_dtype_name: str = "float8_e4m3fn",
+) -> Dict[str, Any]:
+    """Detect whether a BF16/FP32 tensor sits on (or slightly perturbed from) a global power-of-2 FP8 grid."""
+    sqnr = float(mxfp8_neg1.get("sqnr_db", 0.0))
+    if sqnr < 36.0 or x_active.numel() == 0:
+        return {
+            "enabled": False,
+            "grid_sqnr_db": round(sqnr, 4),
+            "moved_ratio": 1.0,
+            "moved_rms": 0.0,
+            "no_clip_mantissa": False,
+        }
+
+    x_f = x_active.float()
+    absmax = float(x_f.abs().max().item())
+    if absmax <= 0.0:
+        return {
+            "enabled": False,
+            "grid_sqnr_db": round(sqnr, 4),
+            "moved_ratio": 0.0,
+            "moved_rms": 0.0,
+            "no_clip_mantissa": False,
+        }
+
+    spec = FP8_SPECS[fp8_dtype_name]
+    no_clip_mantissa = float(mxfp8_neg1.get("clipped_rate", 1.0)) < 1e-5
+    g_scale = 2.0 ** (math.floor(math.log2(absmax)) - spec["max_exp"])
+    torch_dt = getattr(torch, fp8_dtype_name)
+    q_fp8 = (x_f / g_scale).clamp(-spec["max_val"], spec["max_val"]).to(torch_dt)
+    if no_clip_mantissa and fp8_dtype_name == "float8_e4m3fn":
+        q_u8 = q_fp8.view(torch.uint8)
+        bad_m = ((q_u8 & 0x78) != 0) & ((q_u8 & 0x07) == 0x07)
+        q_fp8 = torch.where(bad_m, q_u8 - 1, q_u8).view(torch_dt)
+    x_snap = q_fp8.float() * g_scale
+    err = x_f - x_snap
+    moved = err.abs() > 1e-12
+    moved_ratio = float(moved.float().mean().item())
+    moved_rms = float(err[moved].pow(2).mean().sqrt().item()) if bool(moved.any()) else 0.0
+    return {
+        "enabled": True,
+        "fp8_dtype": fp8_dtype_name,
+        "no_clip_mantissa": no_clip_mantissa,
+        "grid_sqnr_db": round(sqnr, 4),
+        "moved_ratio": round(moved_ratio, 6),
+        "moved_rms": round(moved_rms, 8),
+    }
+
+
+def analyze_single_tensor(
+    x: torch.Tensor,
+    identity: Dict[str, Any],
+    sim_scale_rule: str = "ocp_floor",
+    fp8_dtype: str = "float8_e4m3fn",
+    group_ends: Optional[List[int]] = None,
+    moe_info: Optional[Dict[str, Any]] = None,
+    raw_mxfp8_hw: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compute a complete numerical profile (global + directional + BF16 + MXFP8 + tags) for one tensor."""
+    prof = factorize_tensor(x)
+    prof["identity"] = identity
+    prof["moe"] = moe_info
+    prof["sim_scale_rule"] = sim_scale_rule
+    prof["bf16_metrics"] = eval_bf16_metrics(x)
+    prof["mxfp8_axis_neg1"] = eval_mxfp8_axis_metrics(
+        x, axis=-1, fp8_dtype_name=fp8_dtype, scale_rule=sim_scale_rule, group_ends=None
+    )
+    ax2 = -2 if x.ndim >= 2 else 0
+    prof["mxfp8_axis_neg2"] = eval_mxfp8_axis_metrics(
+        x,
+        axis=ax2,
+        fp8_dtype_name=fp8_dtype,
+        scale_rule=sim_scale_rule,
+        group_ends=group_ends if (x.ndim == 2 and group_ends is not None) else None,
+    )
+    if identity.get("precision") in ("bf16", "fp32", "fp16"):
+        prof["fp8_grid_init"] = detect_fp8_grid_init(x, prof["mxfp8_axis_neg1"], fp8_dtype)
+    else:
+        prof["fp8_grid_init"] = {
+            "enabled": False,
+            "grid_sqnr_db": 0.0,
+            "moved_ratio": 1.0,
+            "moved_rms": 0.0,
+            "no_clip_mantissa": False,
+        }
+    if raw_mxfp8_hw is not None:
+        prof["raw_mxfp8_hw"] = raw_mxfp8_hw
+    prof["distribution_tags"] = classify_distribution_tags(prof)
+    return prof
+
+
+def aggregate_profiles(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Average quantile curves & summary metrics across layers/ranks to form a pooled profile."""
+    assert entries
+    base = json.loads(json.dumps(entries[0]))
+
+    def _avg_list(getter) -> List[float]:
+        lists = [getter(e) for e in entries]
+        n = len(lists[0])
+        return [round(sum(lst[i] for lst in lists) / len(lists), 8) for i in range(n)]
+
+    def _avg_scalar(getter) -> float:
+        vals = [getter(e) for e in entries]
+        return round(sum(vals) / len(vals), 6)
+
+    gm = base["generative_model"]
+    gm["chan_log_scale"]["block_quantiles"] = _avg_list(lambda e: e["generative_model"]["chan_log_scale"]["block_quantiles"])
+    gm["chan_log_scale"]["local_quantiles"] = _avg_list(lambda e: e["generative_model"]["chan_log_scale"]["local_quantiles"])
+    gm["chan_norm_bias_quantiles"] = _avg_list(lambda e: e["generative_model"]["chan_norm_bias_quantiles"])
+    gm["row_log_scale"]["block_quantiles"] = _avg_list(lambda e: e["generative_model"]["row_log_scale"]["block_quantiles"])
+    gm["row_log_scale"]["local_quantiles"] = _avg_list(lambda e: e["generative_model"]["row_log_scale"]["local_quantiles"])
+    gm["z_core_quantiles"] = _avg_list(lambda e: e["generative_model"]["z_core_quantiles"])
+    if "global_core_quantiles" in gm:
+        gm["global_core_quantiles"] = _avg_list(lambda e: e["generative_model"]["global_core_quantiles"])
+    gm["row0_scale_ratio"] = _avg_scalar(lambda e: e["generative_model"]["row0_scale_ratio"])
+    gm["exact_zero_ratio"] = _avg_scalar(lambda e: e["generative_model"]["exact_zero_ratio"])
+    gm["exact_zero_ratio_active"] = _avg_scalar(lambda e: e["generative_model"].get("exact_zero_ratio_active", 0.0))
+    gm["zero_col_ratio"] = _avg_scalar(lambda e: e["generative_model"]["zero_col_ratio"])
+    gm["zero_row_ratio"] = _avg_scalar(lambda e: e["generative_model"]["zero_row_ratio"])
+    gm["zero_row_contiguous_ratio"] = _avg_scalar(lambda e: e["generative_model"].get("zero_row_contiguous_ratio", 0.0))
+
+    for k in (
+        "mean", "std", "rms", "absmax", "skewness", "excess_kurtosis", "exact_zero_ratio",
+        "zero_col_ratio", "zero_row_ratio", "neg_ratio", "pos_neg_absmax_ratio",
+        "outlier_6sigma_ratio", "outlier_10sigma_ratio",
+    ):
+        base["global"][k] = _avg_scalar(lambda e, key=k: e["global"][key])
+
+    for k in (
+        "chan_absmax_max_over_med", "chan_rms_max_over_med", "row_rms_max_over_med",
+        "massive_row_5x_ratio", "row0_scale_ratio", "expert_rms_max_over_min",
+    ):
+        base["structure"][k] = _avg_scalar(lambda e, key=k: e["structure"][key])
+
+    if "bf16_metrics" in base and all("bf16_metrics" in e for e in entries):
+        for k in ("sqnr_db", "cos_sim", "rel_l2", "max_abs_err", "zero_flush_rate", "subnormal_rate", "overflow_rate", "already_bf16_exact_rate"):
+            base["bf16_metrics"][k] = _avg_scalar(lambda e, key=k: e["bf16_metrics"][key])
+
+    for ax_key in ("mxfp8_axis_neg1", "mxfp8_axis_neg2"):
+        if ax_key in base and all(ax_key in e for e in entries):
+            for k in ("sqnr_db", "cos_sim", "rel_l2", "zero_flush_rate", "subnormal_rate", "sat_rate", "clipped_rate"):
+                base[ax_key][k] = _avg_scalar(lambda e, ak=ax_key, key=k: e[ak][key])
+            base[ax_key]["crest_p50_p90_p99_max"] = _avg_list(lambda e, ak=ax_key: e[ak]["crest_p50_p90_p99_max"])
+            base[ax_key]["intra_dr_bits_p50_p90_p99_max"] = _avg_list(
+                lambda e, ak=ax_key: e[ak]["intra_dr_bits_p50_p90_p99_max"]
+            )
+
+    grid_entries = [e["fp8_grid_init"] for e in entries if e.get("fp8_grid_init", {}).get("enabled")]
+    if grid_entries:
+        base["fp8_grid_init"] = {
+            "enabled": True,
+            "fp8_dtype": grid_entries[0].get("fp8_dtype", "float8_e4m3fn"),
+            "no_clip_mantissa": sum(1 for g in grid_entries if g.get("no_clip_mantissa")) * 2 >= len(grid_entries),
+            "grid_sqnr_db": round(sum(g["grid_sqnr_db"] for g in grid_entries) / len(grid_entries), 4),
+            "moved_ratio": round(sum(g["moved_ratio"] for g in grid_entries) / len(grid_entries), 6),
+            "moved_rms": round(sum(g["moved_rms"] for g in grid_entries) / len(grid_entries), 8),
+        }
+    else:
+        base["fp8_grid_init"] = {
+            "enabled": False,
+            "grid_sqnr_db": 0.0,
+            "moved_ratio": 1.0,
+            "moved_rms": 0.0,
+            "no_clip_mantissa": False,
+        }
+
+    moe_entries = [e["moe"] for e in entries if e.get("moe")]
+    if moe_entries:
+        pooled_lengths = [l for m in moe_entries for l in m["group_lengths"]]
+        base["moe"] = {
+            "num_groups": moe_entries[0]["num_groups"],
+            "pooled_group_lengths_quantiles": [
+                round(v, 2) for v in fast_quantiles(torch.tensor(pooled_lengths, dtype=torch.float32), Q_GRID_STRUCT)
+            ],
+            "mean_imbalance_max_over_mean": round(
+                sum(m["imbalance_max_over_mean"] for m in moe_entries) / len(moe_entries), 4
+            ),
+            "mean_capacity_tail": round(sum(m["capacity_tail"] for m in moe_entries) / len(moe_entries), 2),
+            "non_mult32_rate": round(sum(m["non_mult32_groups"] for m in moe_entries) / max(len(pooled_lengths), 1), 4),
+            "non_mult64_rate": round(sum(m["non_mult64_groups"] for m in moe_entries) / max(len(pooled_lengths), 1), 4),
+            "zero_len_rate": round(sum(m["zero_len_groups"] for m in moe_entries) / max(len(pooled_lengths), 1), 4),
+            "sample_group_lengths": moe_entries[0]["group_lengths"],
+        }
+
+    exp_spans = [e["global"]["exp_span"] for e in entries if e["global"].get("exp_span")]
+    if exp_spans:
+        base["global"]["exp_span"] = [min(s[0] for s in exp_spans), max(s[1] for s in exp_spans)]
+    base["global"]["absmax_max"] = round(max(e["global"]["absmax"] for e in entries), 8)
+
+    base["aggregated_from_layers"] = sorted({e["identity"]["layer"] for e in entries})
+    base["aggregated_from_ranks"] = sorted({e["identity"]["rank"] for e in entries})
+    base["identity"]["layer"] = (
+        base["aggregated_from_layers"][0] if len(base["aggregated_from_layers"]) == 1 else "all"
+    )
+    if len(base["aggregated_from_ranks"]) > 1:
+        base["identity"]["rank"] = "all"
+    base["distribution_tags"] = classify_distribution_tags(base)
+    return base
+
+
+def write_markdown_report(
+    out_path: str,
+    model_name: str,
+    agg_profiles: Dict[str, Dict[str, Any]],
+    detected_rules: Dict[str, int],
+) -> None:
+    """Write a concise BF16 + MXFP8 numerical characterization Markdown summary."""
+    lines = [
+        f"# {model_name} BF16 / MXFP8 Operand Numerical Analysis Report",
+        "",
+        f"- Detected E8M0 scale rule votes: `{detected_rules}`",
+        "",
+        "## Summary by (Precision, Step, Module, Operand, Role) [Aggregated Across Layers]",
+        "",
+        "| Key | Shape | RMS | AbsMax | Kurt | Skew | ChanMax/Med | RowMax/Med | BF16 SQNR | MXFP8(-1/-2) | CrestP99(-1/-2) | Tags |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|---|",
+    ]
+    for key in sorted(agg_profiles.keys()):
+        p = agg_profiles[key]
+        g = p["global"]
+        st = p["structure"]
+        bf = p.get("bf16_metrics", {})
+        m1 = p.get("mxfp8_axis_neg1", {})
+        m2 = p.get("mxfp8_axis_neg2", {})
+        c1 = m1.get("crest_p50_p90_p99_max", [0, 0, 0, 0])[2]
+        c2 = m2.get("crest_p50_p90_p99_max", [0, 0, 0, 0])[2]
+        tags = ", ".join(p.get("distribution_tags", []))
+        lines.append(
+            f"| `{key}` | `{p['canonical_shape']}` | {g['rms']:.3e} | {g['absmax']:.3e} | "
+            f"{g['excess_kurtosis']:.1f} | {g['skewness']:.2f} | "
+            f"{st['chan_absmax_max_over_med']:.1f} | {st['row_rms_max_over_med']:.1f} | "
+            f"{bf.get('sqnr_db', 0.0):.1f} dB | {m1.get('sqnr_db', 0.0):.2f} / {m2.get('sqnr_db', 0.0):.2f} dB | "
+            f"{c1:.2f} / {c2:.2f} | `{tags}` |"
+        )
+    Path(out_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _process_shard(
+    worker_id: int,
+    adapter_cfg: Dict[str, Any],
+    units: List[str],
+    sim_scale_rule: str,
+    device_str: str,
+    multi_rank: bool,
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]:
+    if device_str.startswith("cuda"):
+        torch.cuda.set_device(device_str)
+    adapter = detect_adapter(**adapter_cfg)
+
+    local_per_layer: Dict[str, Dict[str, Any]] = {}
+    local_votes: Dict[str, int] = defaultdict(int)
+    t0 = time.time()
+
+    for idx, unit in enumerate(units, 1):
+        for item in adapter.iter_unit_tensors(unit, device=device_str):
+            prof = analyze_single_tensor(
+                item.tensor,
+                identity=item.identity,
+                sim_scale_rule=sim_scale_rule,
+                fp8_dtype=item.fp8_dtype,
+                group_ends=item.group_ends,
+                moe_info=item.moe_info,
+                raw_mxfp8_hw=item.raw_mxfp8_hw,
+            )
+            if item.raw_mxfp8_hw and item.raw_mxfp8_hw.get("detected_scale_rule", "unknown") != "unknown":
+                local_votes[item.raw_mxfp8_hw["detected_scale_rule"]] += 1
+
+            ident = item.identity
+            rank_tag = f"|rank_{ident['rank']}" if multi_rank else ""
+            layer_key = (
+                f"{ident['precision']}|step_{ident['step']:04d}|layer_{ident['layer']:02d}{rank_tag}"
+                f"|{ident['module']}|{ident['operand']}|{ident['consumer_role']}"
+            )
+            local_per_layer[layer_key] = prof
+            del item
+
+        if device_str.startswith("cuda") and idx % 5 == 0:
+            torch.cuda.empty_cache()
+
+        if idx % 10 == 0 or idx == len(units):
+            print(f"[worker {worker_id} @ {device_str}] {idx}/{len(units)} units ({time.time() - t0:.1f}s)", flush=True)
+
+    return local_per_layer, dict(local_votes)
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    ap = argparse.ArgumentParser(
+        description="Unified LLM BF16/MXFP8 operand analyzer (DeepSeek V4.1, Qwen ctlab manifest.json, generic dirs)."
+    )
+    ap.add_argument("--root", required=True, help="Dump directory or manifest.json path")
+    ap.add_argument(
+        "--format",
+        default="auto",
+        choices=["auto", "dsv41", "ctlab_manifest", "generic"],
+        help="Input dump format (default: auto-detect)",
+    )
+    ap.add_argument("--model-name", default=None, help="Optional explicit model label recorded in profiles.json")
+    ap.add_argument("--entry-snapshot", default=None, help="[dsv41] Path to entry_snapshot dir")
+    ap.add_argument("--out-dir", default="./output", help="Output directory for profiles.json and analysis_report.md")
+    ap.add_argument("--precisions", nargs="+", default=["bf16", "mxfp8"], help="[dsv41] Precisions to scan")
+    ap.add_argument("--steps", nargs="+", default=["step_0001", "step_0015", "step_0030"], help="[dsv41] Steps to scan")
+    ap.add_argument("--ranks", nargs="+", default=["rank_0"], help="[dsv41] Ranks to scan")
+    ap.add_argument("--layers", nargs="*", default=None, help="Optional layer subset, e.g. layer_00 layer_01")
+    ap.add_argument("--no-extra-linear", action="store_true", help="[ctlab] Only analyze A/W/dY (skip Y/dA/dW/bias)")
+    ap.add_argument("--no-attention", action="store_true", help="[ctlab] Skip 4D self_attn tensors")
+    ap.add_argument(
+        "--scale-rule",
+        default="auto",
+        choices=["auto", "ocp_floor", "ceil"],
+        help="MXFP8 simulation E8M0 rule ('auto' detects from raw MXFP8 bytes or defaults to ocp_floor)",
+    )
+    ap.add_argument("--device", default="cpu", help="cpu or cuda")
+    ap.add_argument("--num-gpus", type=int, default=1, help="Number of CUDA GPUs for parallel sharding")
+    args = ap.parse_args(argv)
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    adapter_cfg = {
+        "root": args.root,
+        "fmt": args.format,
+        "entry_snapshot": args.entry_snapshot,
+        "precisions": args.precisions,
+        "steps": args.steps,
+        "ranks": args.ranks,
+        "layers": args.layers,
+        "include_extra_linear": not args.no_extra_linear,
+        "include_attention": not args.no_attention,
+        "model_name": args.model_name,
+    }
+    adapter = detect_adapter(**adapter_cfg)
+    model_name = args.model_name or adapter.model_name()
+    units = adapter.discover_units()
+    print(f"[analyze] Format={adapter.format_name} | Model={model_name} | Found {len(units)} units under {args.root}")
+    if not units:
+        sys.exit(1)
+
+    detected_votes: Dict[str, int] = defaultdict(int)
+    sim_scale_rule = args.scale_rule
+    if sim_scale_rule == "auto":
+        if isinstance(adapter, DeepSeekV41Adapter):
+            sim_scale_rule, probe_votes = adapter.probe_scale_rule(units)
+            for k, v in probe_votes.items():
+                detected_votes[k] += v
+            print(f"[analyze] Auto-detected Ascend E8M0 scale_rule = '{sim_scale_rule}' (votes={dict(detected_votes)})")
+        else:
+            sim_scale_rule = "ocp_floor"
+
+    t0 = time.time()
+    multi_rank = isinstance(adapter, DeepSeekV41Adapter) and len(args.ranks) > 1
+    per_layer_profiles: Dict[str, Dict[str, Any]] = {}
+
+    use_multi_gpu = args.device.startswith("cuda") and args.num_gpus > 1 and torch.cuda.is_available() and len(units) > 1
+    if use_multi_gpu:
+        n_gpu = min(args.num_gpus, torch.cuda.device_count(), len(units))
+        print(f"[analyze] Launching {n_gpu} GPU workers (cuda:0..cuda:{n_gpu - 1})")
+        if all(os.path.isfile(u) for u in units):
+            units_sorted = sorted(units, key=lambda p: os.path.getsize(p), reverse=True)
+        else:
+            units_sorted = units
+        ctx = mp.get_context("spawn")
+        with concurrent.futures.ProcessPoolExecutor(max_workers=n_gpu, mp_context=ctx) as ex:
+            futs = [
+                ex.submit(_process_shard, wid, adapter_cfg, units_sorted[wid::n_gpu], sim_scale_rule, f"cuda:{wid}", multi_rank)
+                for wid in range(n_gpu)
+            ]
+            for fut in futs:
+                loc_prof, loc_votes = fut.result()
+                per_layer_profiles.update(loc_prof)
+                for k, v in loc_votes.items():
+                    detected_votes[k] += v
+    else:
+        loc_prof, loc_votes = _process_shard(0, adapter_cfg, units, sim_scale_rule, args.device, multi_rank)
+        per_layer_profiles.update(loc_prof)
+        for k, v in loc_votes.items():
+            detected_votes[k] += v
+
+    agg_buckets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    layer_rank_buckets: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for prof in per_layer_profiles.values():
+        ident = prof["identity"]
+        agg_key = (
+            f"{ident['precision']}|step_{ident['step']:04d}|layer_all"
+            f"|{ident['module']}|{ident['operand']}|{ident['consumer_role']}"
+        )
+        lr_key = (
+            f"{ident['precision']}|step_{ident['step']:04d}|layer_{ident['layer']:02d}|rank_all"
+            f"|{ident['module']}|{ident['operand']}|{ident['consumer_role']}"
+        )
+        agg_buckets[agg_key].append(prof)
+        layer_rank_buckets[lr_key].append(prof)
+
+    agg_profiles = {k: aggregate_profiles(v) for k, v in agg_buckets.items()}
+    layer_rank_all_profiles = {k: aggregate_profiles(v) for k, v in layer_rank_buckets.items()}
+    payload = {
+        "schema": "llm_operand_profiles_v3",
+        "model_name": model_name,
+        "source_format": adapter.format_name,
+        "detected_scale_rule": sim_scale_rule,
+        "detected_scale_rule_votes": dict(detected_votes),
+        "aggregated_profiles": agg_profiles,
+        "layer_rank_all_profiles": layer_rank_all_profiles,
+        "per_layer_profiles": per_layer_profiles,
+    }
+    prof_path = os.path.join(args.out_dir, "profiles.json")
+    with open(prof_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2)
+
+    rep_path = os.path.join(args.out_dir, "analysis_report.md")
+    write_markdown_report(rep_path, model_name, agg_profiles, dict(detected_votes))
+    print(
+        f"[analyze] Done in {time.time() - t0:.1f}s! Wrote:\n"
+        f"  - {prof_path} ({len(per_layer_profiles)} per-layer, "
+        f"{len(layer_rank_all_profiles)} layer_XX|rank_all, {len(agg_profiles)} layer_all)\n"
+        f"  - {rep_path}"
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1183 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DeepSeek V4.1 大模型“数据体检”与高仿测试生成器报告（通俗版）</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      --background: #f8fafc;
+      --content: #f1f5f9;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --card-border: #e2e8f0;
+      --foreground: #0f172a;
+      --muted-foreground: #475569;
+      --code-foreground: #0f172a;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+      --success: #16a34a;
+      --warning: #d97706;
+      --error: #dc2626;
+      --chart-1: #2563eb;
+      --chart-2: #0891b2;
+      --chart-3: #d97706;
+      --chart-4: #7c3aed;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --background: #0b1120;
+        --content: #111827;
+        --card: #1e293b;
+        --border: #334155;
+        --card-border: #334155;
+        --foreground: #f8fafc;
+        --muted-foreground: #94a3b8;
+        --code-foreground: #e2e8f0;
+        --primary: #3b82f6;
+        --primary-foreground: #ffffff;
+        --success: #22c55e;
+        --warning: #f59e0b;
+        --error: #f87171;
+        --chart-1: #60a5fa;
+        --chart-2: #22d3ee;
+        --chart-3: #fbbf24;
+        --chart-4: #a78bfa;
+      }
+    }
+    body { font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; }
+    html { scroll-behavior: smooth; }
+    .tab-btn {
+      transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+    }
+    .tab-btn[data-active="true"] {
+      background-color: var(--primary);
+      color: var(--primary-foreground);
+      border-color: var(--primary);
+    }
+    .tab-btn[data-active="false"] {
+      background-color: var(--card);
+      color: var(--muted-foreground);
+      border-color: var(--border);
+    }
+    .tab-btn[data-active="false"]:hover {
+      color: var(--foreground);
+      border-color: var(--primary);
+    }
+    .svg-interactive { cursor: pointer; transition: opacity 150ms ease; }
+    .svg-interactive:hover { opacity: 0.9; }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
+  <div class="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+
+    <!-- ==================== HEADER & PLAIN INTRO ==================== -->
+    <header class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 sm:p-6 space-y-4">
+      <div class="flex flex-wrap items-start justify-between gap-4">
+        <div class="space-y-2 min-w-0">
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="px-2.5 py-0.5 rounded-full font-medium bg-[var(--primary)] text-[var(--primary-foreground)]">DeepSeek V4.1 通俗解读</span>
+            <span class="px-2.5 py-0.5 rounded-full border border-[var(--border)] text-[var(--muted-foreground)]">10 层网络 · 8 张 AI 芯片 · 训练 30 步</span>
+            <span class="px-2.5 py-0.5 rounded-full border border-[var(--border)] text-[var(--muted-foreground)]">实测 2,400 份真实切片</span>
+          </div>
+          <h1 class="text-xl sm:text-2xl font-bold tracking-tight text-[var(--foreground)]">
+            大模型省显存压缩“数据体检”与高仿测试生成器报告
+          </h1>
+          <p class="text-sm text-[var(--muted-foreground)] max-w-3xl leading-relaxed">
+            为了让大模型算得更快、占显存更少，芯片会把原本很精细的数字<strong>“打包压缩”</strong>（类似把高清照片压成小图）。
+            我们对 DeepSeek V4.1 做了全面体检，搞清楚了<strong>哪些数据最容易“压糊”、多张芯片干活哪里最容易“卡壳”</strong>，并照着真实体检规律造了一套<strong>高仿测试数据生成器</strong>，用来给芯片和算法提前做压力测试。
+          </p>
+        </div>
+        <div class="flex items-center gap-2 text-xs shrink-0 px-3 py-2 rounded-xl border border-[var(--border)] bg-[var(--content)]">
+          <span class="inline-block w-2.5 h-2.5 rounded-full bg-[var(--success)]"></span>
+          <span class="font-medium text-[var(--foreground)]">高仿生成器 36/36 全达标</span>
+        </div>
+      </div>
+
+      <!-- Plain Analogy Strip: 30-Second Cheat Sheet -->
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1 text-xs">
+        <div class="p-3 rounded-xl bg-[var(--content)] border border-[var(--card-border)] space-y-1">
+          <div class="font-semibold text-[var(--foreground)]">📏 芯片怎么压缩数字？</div>
+          <p class="text-[var(--muted-foreground)]">每 <strong>32 个数字分成一组</strong>，共用一把刻度尺打包。如果组里突然冒出一个“巨无霸”，整组刻度尺被迫拉大，剩下 31 个小数就会被压模糊甚至直接压成 0。</p>
+        </div>
+        <div class="p-3 rounded-xl bg-[var(--content)] border border-[var(--card-border)] space-y-1">
+          <div class="font-semibold text-[var(--foreground)]">🔍 怎么衡量“压得好不好”？</div>
+          <p class="text-[var(--muted-foreground)]">看<strong>压缩清晰度（单位 dB，越高越清楚）</strong>。常规数据在 30.5 以上比较稳；一旦掉到 <strong>29.5 以下</strong>，就说明这里“刺头”太多、最容易出精度问题。</p>
+        </div>
+        <div class="p-3 rounded-xl bg-[var(--content)] border border-[var(--card-border)] space-y-1">
+          <div class="font-semibold text-[var(--foreground)]">🧪 为什么要造“高仿生成器”？</div>
+          <p class="text-[var(--muted-foreground)]">真实数据体积高达 315 GB 难搬运，而普通随机数又太“规矩听话”，测不出真实故障。高仿生成器能几秒造出<strong>带真实毛病</strong>的测试数据。</p>
+        </div>
+      </div>
+
+      <!-- Anchor Nav -->
+      <nav aria-label="章节导航" class="flex items-center gap-2 overflow-x-auto no-scrollbar pt-2 border-t border-[var(--card-border)] text-xs whitespace-nowrap">
+        <a href="#sec-risk" class="px-3 py-1.5 rounded-lg border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)]">1. 哪里最容易压糊？</a>
+        <a href="#sec-drift" class="px-3 py-1.5 rounded-lg border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)]">2. 训练 30 步发生了什么？</a>
+        <a href="#sec-mech" class="px-3 py-1.5 rounded-lg border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)]">3. 三个隐蔽的“底层暗坑”</a>
+        <a href="#sec-gen" class="px-3 py-1.5 rounded-lg border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)]">4. 高仿数据到底准不准？</a>
+        <a href="#sec-play" class="px-3 py-1.5 rounded-lg border border-[var(--border)] text-[var(--foreground)] hover:border-[var(--primary)]">5. 不同测试怎么选？</a>
+      </nav>
+    </header>
+
+    <!-- ==================== 5 PLAIN KPI CARDS ==================== -->
+    <section aria-label="五大核心结论" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 flex flex-col justify-between gap-2">
+        <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+          <span>芯片打包规律</span>
+          <span class="font-semibold text-[var(--success)]">100% 摸清</span>
+        </div>
+        <div class="text-2xl font-bold font-mono tabular-nums text-[var(--foreground)]">576 / 576</div>
+        <div class="text-xs text-[var(--muted-foreground)]">全部实锤采用“超标直接削平”规则，自研打包做到零位差还原</div>
+      </div>
+
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 flex flex-col justify-between gap-2">
+        <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+          <span>头号易糊部位</span>
+          <span class="font-semibold text-[var(--error)]">清晰度垫底</span>
+        </div>
+        <div class="text-2xl font-bold font-mono tabular-nums text-[var(--error)]">29.04 dB</div>
+        <div class="text-xs text-[var(--muted-foreground)]">专家门控“改错信号”尖刺逼近物理极限，小数最容易被压没</div>
+      </div>
+
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 flex flex-col justify-between gap-2">
+        <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+          <span>8 卡分工不均</span>
+          <span class="font-semibold text-[var(--warning)]">忙闲差 2.58 倍</span>
+        </div>
+        <div class="text-2xl font-bold font-mono tabular-nums text-[var(--warning)]">90.6%</div>
+        <div class="text-xs text-[var(--muted-foreground)]">任务凑不齐芯片喜欢的 64 整块，更有 <strong>8.4% 专家完全空转</strong></div>
+      </div>
+
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 flex flex-col justify-between gap-2">
+        <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+          <span>压缩训练 30 步</span>
+          <span class="font-semibold text-[var(--error)]">超合格线</span>
+        </div>
+        <div class="text-2xl font-bold font-mono tabular-nums text-[var(--foreground)]">1.05% 偏差</div>
+        <div class="text-xs text-[var(--muted-foreground)]">高于 0.5% 验收线，且 <strong>100%</strong> 样本在压缩后分给了不同专家</div>
+      </div>
+
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 flex flex-col justify-between gap-2">
+        <div class="flex items-center justify-between text-xs text-[var(--muted-foreground)]">
+          <span>高仿生成器验收</span>
+          <span class="font-semibold text-[var(--success)]">全部通过</span>
+        </div>
+        <div class="text-2xl font-bold font-mono tabular-nums text-[var(--success)]">36 / 36</div>
+        <div class="text-xs text-[var(--muted-foreground)]">高仿数据与真实数据外形偏差仅 <strong>0.3%–2%</strong>，大幅碾压普通随机数</div>
+      </div>
+    </section>
+
+    <!-- ==================== SECTION 1: RISK RADAR ==================== -->
+    <section id="sec-risk" class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 sm:p-6 space-y-5">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-lg font-bold text-[var(--foreground)]">1. 全网“体检风险地图”：哪些数据最容易被压糊？</h2>
+          <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+            气泡越靠<strong>右下角</strong>越危险（清晰度越低 + 组内巨无霸越突出），气泡越大表示极端怪数越密集；点击任意气泡看白话诊断。
+          </p>
+        </div>
+        <div class="flex items-center gap-1.5 text-xs" role="group" aria-label="切换训练阶段">
+          <span class="text-[var(--muted-foreground)] mr-1">查看阶段:</span>
+          <button class="tab-btn px-3 py-1 rounded-lg border font-medium" data-step="1" data-active="false" onclick="setRiskStep(1)">刚起步 (第1步)</button>
+          <button class="tab-btn px-3 py-1 rounded-lg border font-medium" data-step="15" data-active="false" onclick="setRiskStep(15)">训练中 (第15步)</button>
+          <button class="tab-btn px-3 py-1 rounded-lg border font-medium" data-step="30" data-active="true" onclick="setRiskStep(30)">稳定期 (第30步)</button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+        <!-- Bubble Radar -->
+        <div class="lg:col-span-8 bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3 sm:p-4 overflow-x-auto">
+          <svg id="risk-radar-svg" viewBox="0 0 660 390" class="w-full min-w-[540px] h-auto block"></svg>
+        </div>
+
+        <!-- Plain-Language Inspector -->
+        <div class="lg:col-span-4 flex flex-col justify-between bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-4">
+          <div id="risk-inspector" class="space-y-3"></div>
+          <div class="pt-3 border-t border-[var(--card-border)] space-y-2 text-xs">
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+              <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full inline-block" style="background:var(--chart-1)"></span>思考数据（前向激活）</span>
+              <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full inline-block" style="background:var(--error)"></span>改错信号（反向梯度）</span>
+              <span class="flex items-center gap-1.5"><span class="w-3 h-0.5 inline-block border-t-2 border-dashed border-[var(--warning)]"></span>5.66 极限值（1巨配31小）</span>
+            </div>
+            <p class="text-[var(--muted-foreground)]">
+              注：模型自身的“记忆参数（权重）”因为天生带格子结构，清晰度远高于普通数据（40–347 dB），将在第 3 章单独拆解。
+            </p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Dual-Axis Dumbbell + Top-3 Cards -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 pt-2">
+        <div class="lg:col-span-7 bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-2 overflow-x-auto">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-semibold text-[var(--foreground)]">换个方向打包，清晰度大不同：横切 vs 竖切</h3>
+            <div class="flex items-center gap-3 text-xs text-[var(--muted-foreground)]">
+              <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full inline-block" style="background:var(--chart-1)"></span>横着打包 (按特征)</span>
+              <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full inline-block" style="background:var(--chart-4)"></span>竖着打包 (按字词)</span>
+            </div>
+          </div>
+          <svg id="dumbbell-svg" viewBox="0 0 600 265" class="w-full min-w-[500px] h-auto block"></svg>
+          <p class="text-xs text-[var(--muted-foreground)]">
+            <strong>一眼看穿规律</strong>：<strong>思考数据（蓝点靠左）</strong>横着打包更容易糊；<strong>改错信号（紫点靠左）</strong>清一色竖着打包更差——说明字词之间的改错力度差距极大。
+          </p>
+        </div>
+
+        <div class="lg:col-span-5 bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 flex flex-col justify-between space-y-3">
+          <div>
+            <h3 class="text-sm font-semibold text-[var(--foreground)]">全网最难啃的“三大刺头”（必测重点）</h3>
+            <p class="text-xs text-[var(--muted-foreground)] mt-0.5">第 30 步稳定期实测 · 只要扛住这三个，压缩就稳了大半</p>
+          </div>
+          <div class="space-y-2.5 text-xs">
+            <div class="p-3 rounded-lg bg-[var(--card)] border border-[var(--border)] space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-[var(--foreground)]">① 专家门控·改错信号</span>
+                <span class="font-mono font-semibold text-[var(--error)]">29.04 dB (垫底)</span>
+              </div>
+              <div class="text-[var(--muted-foreground)]">信号微弱到百万分之三，但尖刺指数高达 <strong>5.51</strong>（逼近极限 5.66），把大量小数直接压成了 0。</div>
+            </div>
+            <div class="p-3 rounded-lg bg-[var(--card)] border border-[var(--border)] space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-[var(--foreground)]">② 专家·放大输出</span>
+                <span class="font-mono font-semibold text-[var(--warning)]">29.54 dB (前向最差)</span>
+              </div>
+              <div class="text-[var(--muted-foreground)]">两路数字相乘导致“强者越强”，冒出比平均值大 <strong>73 倍</strong>的超级正向尖刺，且越训练涨得越高。</div>
+            </div>
+            <div class="p-3 rounded-lg bg-[var(--card)] border border-[var(--border)] space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-[var(--foreground)]">③ 注意力展开·改错信号</span>
+                <span class="font-mono font-semibold text-[var(--chart-3)]">29.65 dB (声音最轻)</span>
+              </div>
+              <div class="text-[var(--muted-foreground)]">全网声音最轻（仅 <strong>0.000001</strong>），不同特征之间冷热差距高达 <strong>25 倍</strong>，极易触发下溢归零。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SECTION 2: 30-STEP EVOLUTION ==================== -->
+    <section id="sec-drift" class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 sm:p-6 space-y-5">
+      <div>
+        <h2 class="text-lg font-bold text-[var(--foreground)]">2. 连续训练 30 步：为什么越练越容易跑偏？</h2>
+        <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+          左边看压缩版模型和标准版模型的“成绩差距”；右边看随着训练推进，数据本身怎么一步步变得更极端。
+        </p>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <!-- Left: 30-step Loss Curve -->
+        <div class="lg:col-span-6 bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-2 overflow-x-auto">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-sm font-semibold text-[var(--foreground)]">压缩版 vs 标准版：每一步的误差波动（前 24 步明细）</h3>
+            <span id="loss-hover-readout" class="text-xs font-mono text-[var(--primary)]">悬停圆点看单步</span>
+          </div>
+          <svg id="loss-curve-svg" viewBox="0 0 560 280" class="w-full min-w-[460px] h-auto block"></svg>
+          <div class="flex flex-wrap gap-2 text-xs text-[var(--muted-foreground)]">
+            <span class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]">第1步几乎一致: <strong>0.10%</strong></span>
+            <span class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]">第3步路线走岔峰值: <strong class="text-[var(--error)]">1.96%</strong></span>
+            <span class="px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]">30步平均: <strong class="text-[var(--warning)]">1.05% (高于0.5%合格线)</strong></span>
+          </div>
+        </div>
+
+        <!-- Right: Drift Switcher -->
+        <div class="lg:col-span-6 bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-3 overflow-x-auto">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-semibold text-[var(--foreground)]">数据脾气随训练步数怎么变？</h3>
+            <div class="flex items-center gap-1.5 text-xs">
+              <button class="tab-btn px-2.5 py-1 rounded-lg border font-medium" data-drift="kurt" data-active="true" onclick="setDriftMode('kurt')">尖刺变猛</button>
+              <button class="tab-btn px-2.5 py-1 rounded-lg border font-medium" data-drift="rms" data-active="false" onclick="setDriftMode('rms')">声音差百万倍</button>
+              <button class="tab-btn px-2.5 py-1 rounded-lg border font-medium" data-drift="absmax" data-active="false" onclick="setDriftMode('absmax')">峰值抬头</button>
+            </div>
+          </div>
+          <svg id="drift-svg" viewBox="0 0 560 270" class="w-full min-w-[460px] h-auto block"></svg>
+          <p id="drift-caption" class="text-xs text-[var(--muted-foreground)]"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SECTION 3: THREE HIDDEN TRAPS ==================== -->
+    <section id="sec-mech" class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 sm:p-6 space-y-5">
+      <div>
+        <h2 class="text-lg font-bold text-[var(--foreground)]">3. 三个肉眼看不见的“底层暗坑”图解</h2>
+        <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+          做完深度解剖后，我们挖出了三个让普通测试脚本完全失效的隐藏机关——用三张图一次性讲透。
+        </p>
+      </div>
+
+      <!-- Trap A: Mantissa 1.875 Clipping -->
+      <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-3 overflow-x-auto">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="text-sm font-semibold text-[var(--foreground)]">暗坑一：为什么两类“记忆参数”清晰度差了近 10 倍？（40 dB vs 344→70 dB）</h3>
+          <span class="text-xs px-2.5 py-0.5 rounded-full bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)]">秘密藏在“第 8 格超标档位”里</span>
+        </div>
+        <svg viewBox="0 0 980 238" class="w-full min-w-[740px] h-auto block">
+          <text x="16" y="24" font-size="13" font-weight="600" fill="var(--foreground)">压缩格式一共有 8 个精细刻度，芯片把第 8 格当成“超标区”直接削平</text>
+          <text x="640" y="24" font-size="13" font-weight="600" fill="var(--foreground)">导致的真实清晰度结果</text>
+
+          <!-- Left Box -->
+          <rect x="14" y="38" width="600" height="186" rx="12" fill="var(--card)" stroke="var(--border)" />
+          <rect x="462" y="54" width="136" height="150" rx="8" fill="var(--error)" fill-opacity="0.11" stroke="var(--error)" stroke-opacity="0.4" stroke-dasharray="4 3" />
+          <line x1="462" y1="50" x2="462" y2="208" stroke="var(--error)" stroke-width="2" stroke-dasharray="5 3" />
+          <text x="469" y="68" font-size="12" font-weight="600" fill="var(--error)">芯片削顶线</text>
+          <text x="469" y="84" font-size="12" fill="var(--muted-foreground)">超线一刀削平</text>
+
+          <!-- Track 1 -->
+          <text x="26" y="108" font-size="12" font-weight="600" fill="var(--foreground)">注意力参数</text>
+          <text x="26" y="124" font-size="12" fill="var(--muted-foreground)">(wq_a / wq_b)</text>
+          <line x1="120" y1="112" x2="570" y2="112" stroke="var(--border)" stroke-width="2" />
+          <g font-size="12" text-anchor="middle">
+            <circle cx="132" cy="112" r="5" fill="var(--chart-1)" />
+            <circle cx="187" cy="112" r="5" fill="var(--chart-1)" />
+            <circle cx="242" cy="112" r="5" fill="var(--chart-1)" />
+            <circle cx="297" cy="112" r="5" fill="var(--chart-1)" />
+            <circle cx="352" cy="112" r="5" fill="var(--chart-1)" />
+            <circle cx="407" cy="112" r="5" fill="var(--chart-1)" />
+            <circle cx="462" cy="112" r="5" fill="var(--chart-1)" />
+            <circle cx="518" cy="112" r="8" fill="var(--error)" />
+            <text x="518" y="136" font-size="12" font-weight="700" fill="var(--error)">踩中第8格 · 0.3%被削</text>
+          </g>
+
+          <!-- Track 2 -->
+          <text x="26" y="168" font-size="12" font-weight="600" fill="var(--foreground)">专家参数</text>
+          <text x="26" y="184" font-size="12" fill="var(--muted-foreground)">(down / gate_up)</text>
+          <line x1="120" y1="172" x2="570" y2="172" stroke="var(--border)" stroke-width="2" />
+          <g font-size="12" text-anchor="middle">
+            <circle cx="132" cy="172" r="5" fill="var(--success)" />
+            <circle cx="187" cy="172" r="5" fill="var(--success)" />
+            <circle cx="242" cy="172" r="5" fill="var(--success)" />
+            <circle cx="297" cy="172" r="5" fill="var(--success)" />
+            <circle cx="352" cy="172" r="5" fill="var(--success)" />
+            <circle cx="407" cy="172" r="5" fill="var(--success)" />
+            <circle cx="462" cy="172" r="6" fill="var(--success)" />
+            <circle cx="518" cy="172" r="7" fill="none" stroke="var(--success)" stroke-width="2" stroke-dasharray="3 2" />
+            <text x="518" y="196" font-size="12" font-weight="600" fill="var(--success)">没踩第8格 · 零削顶</text>
+          </g>
+
+          <!-- Ticks -->
+          <g font-size="12" fill="var(--muted-foreground)" text-anchor="middle">
+            <text x="132" y="216">1格</text>
+            <text x="187" y="216">2格</text>
+            <text x="242" y="216">3格</text>
+            <text x="297" y="216">4格</text>
+            <text x="352" y="216">5格</text>
+            <text x="407" y="216">6格</text>
+            <text x="462" y="216" fill="var(--foreground)" font-weight="600">7格(顶)</text>
+            <text x="518" y="216" fill="var(--error)" font-weight="600">8格(1.875)</text>
+          </g>
+
+          <!-- Right Box -->
+          <rect x="634" y="38" width="332" height="186" rx="12" fill="var(--card)" stroke="var(--border)" />
+          <text x="650" y="64" font-size="12" font-weight="600" fill="var(--foreground)">注意力参数（因削顶一直卡在中等）</text>
+          <rect x="650" y="72" width="300" height="16" rx="4" fill="var(--content)" />
+          <rect x="650" y="72" width="110" height="16" rx="4" fill="var(--warning)" />
+          <text x="768" y="85" font-size="12" font-weight="600" font-family="monospace" fill="var(--warning)">40.2–40.9 dB</text>
+
+          <text x="650" y="114" font-size="12" font-weight="600" fill="var(--foreground)">专家参数 · 第1步（天生对齐，几乎无损）</text>
+          <rect x="650" y="122" width="300" height="16" rx="4" fill="var(--content)" />
+          <rect x="650" y="122" width="168" height="16" rx="4" fill="var(--success)" />
+          <text x="826" y="135" font-size="12" font-weight="700" font-family="monospace" fill="var(--success)">343.7–346.8 dB</text>
+
+          <text x="650" y="164" font-size="12" font-weight="600" fill="var(--foreground)">专家参数 · 第15/30步（微小更新松动）</text>
+          <rect x="650" y="172" width="300" height="16" rx="4" fill="var(--content)" />
+          <rect x="650" y="172" width="186" height="16" rx="4" fill="var(--chart-2)" />
+          <text x="844" y="185" font-size="12" font-weight="600" font-family="monospace" fill="var(--chart-2)">69.2–71.2 dB</text>
+          <text x="650" y="210" font-size="12" fill="var(--muted-foreground)">87.5% 步子太小纹丝不动 · 12.5% 挪动最小1格</text>
+        </svg>
+      </div>
+
+      <!-- Trap B & C -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        <!-- Trap B: MoE Routing Imbalance -->
+        <div class="lg:col-span-7 bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-3 overflow-x-auto">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-sm font-semibold text-[var(--foreground)]">暗坑二：8 张芯片“分派任务”严重冷热不均 + 凑不齐整块</h3>
+            <span class="text-xs text-[var(--muted-foreground)]">320 个专家窗口实测</span>
+          </div>
+
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5" id="moe-gauges"></div>
+
+          <!-- Plain box-packing diagram -->
+          <svg viewBox="0 0 600 132" class="w-full min-w-[480px] h-auto block">
+            <rect x="2" y="4" width="596" height="124" rx="10" fill="var(--card)" stroke="var(--border)" />
+            <text x="16" y="25" font-size="12" font-weight="600" fill="var(--foreground)">芯片要求“每个专家独立按 64 个任务打包”，现实却是各种奇形怪状：</text>
+
+            <rect x="16" y="38" width="128" height="44" rx="6" fill="var(--chart-1)" fill-opacity="0.20" stroke="var(--chart-1)" />
+            <text x="80" y="57" font-size="12" font-weight="600" text-anchor="middle" fill="var(--foreground)">专家 A (凑不齐64)</text>
+            <text x="80" y="73" font-size="12" text-anchor="middle" fill="var(--muted-foreground)">尾巴补白凑整</text>
+
+            <rect x="152" y="38" width="102" height="44" rx="6" fill="var(--error)" fill-opacity="0.14" stroke="var(--error)" stroke-dasharray="4 2" />
+            <text x="203" y="57" font-size="12" font-weight="600" text-anchor="middle" fill="var(--error)">专家 B (没活干)</text>
+            <text x="203" y="73" font-size="12" text-anchor="middle" fill="var(--error)">空箱必须跳过</text>
+
+            <rect x="262" y="38" width="146" height="44" rx="6" fill="var(--chart-2)" fill-opacity="0.20" stroke="var(--chart-2)" />
+            <text x="335" y="57" font-size="12" font-weight="600" text-anchor="middle" fill="var(--foreground)">专家 C (爆仓 2.58×)</text>
+            <text x="335" y="73" font-size="12" text-anchor="middle" fill="var(--muted-foreground)">拆成多盒独立打包</text>
+
+            <rect x="416" y="38" width="76" height="44" rx="6" fill="var(--chart-3)" fill-opacity="0.20" stroke="var(--chart-3)" />
+            <text x="454" y="57" font-size="12" font-weight="600" text-anchor="middle" fill="var(--foreground)">专家 D</text>
+            <text x="454" y="73" font-size="12" text-anchor="middle" fill="var(--muted-foreground)">零散小尾</text>
+
+            <rect x="500" y="38" width="84" height="44" rx="6" fill="var(--muted-foreground)" fill-opacity="0.15" stroke="var(--border)" stroke-dasharray="3 2" />
+            <text x="542" y="57" font-size="12" font-weight="600" text-anchor="middle" fill="var(--muted-foreground)">尾部留白</text>
+            <text x="542" y="73" font-size="12" text-anchor="middle" fill="var(--muted-foreground)">强制清零区</text>
+
+            <text x="16" y="106" font-size="12" fill="var(--muted-foreground)">实测单张芯片接到的任务量从 130 到 6,817 不等（相差 52 倍），测试芯片绝不能只用“整整齐齐”的假数据！</text>
+          </svg>
+        </div>
+
+        <!-- Trap C: Layer 09 Zero Rows -->
+        <div class="lg:col-span-5 bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 flex flex-col justify-between space-y-3 overflow-x-auto">
+          <div>
+            <h3 class="text-sm font-semibold text-[var(--foreground)]">暗坑三：最后一层有一大半位置“根本不用算”</h3>
+            <p class="text-xs text-[var(--muted-foreground)] mt-0.5">就像试卷后半截盖住不打分，末层最高 62.6% 整行全都是 0</p>
+          </div>
+
+          <svg viewBox="0 0 420 206" class="w-full min-w-[340px] h-auto block">
+            <text x="4" y="18" font-size="12" font-weight="600" fill="var(--foreground)">第15步 · 末层 · 注意力展开改错</text>
+            <text x="416" y="18" font-size="12" font-weight="700" font-family="monospace" text-anchor="end" fill="var(--error)">有效 37.4% | 全零 62.6%</text>
+            <rect x="4" y="25" width="412" height="22" rx="5" fill="var(--card)" stroke="var(--border)" />
+            <rect x="4" y="25" width="154" height="22" rx="5" fill="var(--chart-1)" fill-opacity="0.32" stroke="var(--chart-1)" />
+            <rect x="160" y="25" width="256" height="22" rx="5" fill="var(--error)" fill-opacity="0.20" stroke="var(--error)" stroke-dasharray="3 2" />
+            <text x="80" y="40" font-size="12" text-anchor="middle" fill="var(--foreground)" font-weight="600">有效区</text>
+            <text x="288" y="40" font-size="12" text-anchor="middle" fill="var(--error)" font-weight="600">整片空白全零区 (62.6%)</text>
+
+            <text x="4" y="72" font-size="12" font-weight="600" fill="var(--foreground)">第30步 · 末层 · 注意力前置改错</text>
+            <text x="416" y="72" font-size="12" font-weight="700" font-family="monospace" text-anchor="end" fill="var(--warning)">有效 58.4% | 全零 41.6%</text>
+            <rect x="4" y="79" width="412" height="22" rx="5" fill="var(--card)" stroke="var(--border)" />
+            <rect x="4" y="79" width="240" height="22" rx="5" fill="var(--chart-1)" fill-opacity="0.32" stroke="var(--chart-1)" />
+            <rect x="246" y="79" width="170" height="22" rx="5" fill="var(--warning)" fill-opacity="0.20" stroke="var(--warning)" stroke-dasharray="3 2" />
+            <text x="122" y="94" font-size="12" text-anchor="middle" fill="var(--foreground)" font-weight="600">有效 58.4%</text>
+            <text x="331" y="94" font-size="12" text-anchor="middle" fill="var(--warning)" font-weight="600">全零 41.6%</text>
+
+            <text x="4" y="126" font-size="12" font-weight="600" fill="var(--foreground)">第30步 · 末层 · 专家输出改错</text>
+            <text x="416" y="126" font-size="12" font-weight="700" font-family="monospace" text-anchor="end" fill="var(--warning)">有效 59.8% | 全零 40.2%</text>
+            <rect x="4" y="133" width="412" height="22" rx="5" fill="var(--card)" stroke="var(--border)" />
+            <rect x="4" y="133" width="246" height="22" rx="5" fill="var(--chart-1)" fill-opacity="0.32" stroke="var(--chart-1)" />
+            <rect x="252" y="133" width="164" height="22" rx="5" fill="var(--warning)" fill-opacity="0.20" stroke="var(--warning)" stroke-dasharray="3 2" />
+            <text x="126" y="148" font-size="12" text-anchor="middle" fill="var(--foreground)" font-weight="600">有效 59.8%</text>
+            <text x="334" y="148" font-size="12" text-anchor="middle" fill="var(--warning)" font-weight="600">全零 40.2%</text>
+
+            <rect x="4" y="166" width="412" height="36" rx="8" fill="var(--card)" stroke="var(--border)" />
+            <text x="14" y="188" font-size="12" fill="var(--muted-foreground)">避坑要点：超半数全零会让传统统计标尺直接崩塌，必须先单独剥离！</text>
+          </svg>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SECTION 4: GENERATOR & VALIDATION ==================== -->
+    <section id="sec-gen" class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 sm:p-6 space-y-5">
+      <div>
+        <h2 class="text-lg font-bold text-[var(--foreground)]">4. 我们怎么造“1:1 高仿测试数据”？实测准不准？</h2>
+        <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+          把体检结果做成一套 5 步“克隆流水线”，下面用实测对比图检验：<strong>高仿数据（绿点）</strong> vs <strong>真实数据（黑圈）</strong> vs <strong>普通随机数（红方块）</strong>。
+        </p>
+      </div>
+
+      <!-- 5-Step Plain Pipeline -->
+      <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-3 sm:p-4 overflow-x-auto">
+        <svg viewBox="0 0 960 92" class="w-full min-w-[740px] h-auto block">
+          <defs>
+            <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)" />
+            </marker>
+          </defs>
+          <g font-size="12">
+            <rect x="6" y="10" width="166" height="72" rx="10" fill="var(--card)" stroke="var(--chart-1)" stroke-width="1.5" />
+            <text x="89" y="34" text-anchor="middle" font-weight="700" fill="var(--chart-1)">① 先挑出空白区</text>
+            <text x="89" y="54" text-anchor="middle" fill="var(--muted-foreground)">有效数字单独建模</text>
+            <text x="89" y="70" text-anchor="middle" fill="var(--muted-foreground)">成片全零原样留出</text>
+            <line x1="172" y1="46" x2="196" y2="46" stroke="var(--muted-foreground)" stroke-width="1.8" marker-end="url(#arr)" />
+
+            <rect x="200" y="10" width="168" height="72" rx="10" fill="var(--card)" stroke="var(--chart-2)" stroke-width="1.5" />
+            <text x="284" y="34" text-anchor="middle" font-weight="700" fill="var(--chart-2)">② 还原横竖高低起伏</text>
+            <text x="284" y="54" text-anchor="middle" fill="var(--muted-foreground)">按 32 格复刻尖刺比例</text>
+            <text x="284" y="70" text-anchor="middle" fill="var(--muted-foreground)">横切竖切清晰度都像</text>
+            <line x1="368" y1="46" x2="392" y2="46" stroke="var(--muted-foreground)" stroke-width="1.8" marker-end="url(#arr)" />
+
+            <rect x="396" y="10" width="168" height="72" rx="10" fill="var(--card)" stroke="var(--chart-3)" stroke-width="1.5" />
+            <text x="480" y="34" text-anchor="middle" font-weight="700" fill="var(--chart-3)">③ 校准整体胖瘦轮廓</text>
+            <text x="480" y="54" text-anchor="middle" fill="var(--muted-foreground)">既保留尖刺又不跑偏</text>
+            <text x="480" y="70" text-anchor="middle" fill="var(--muted-foreground)">外形偏差骤降 200 倍</text>
+            <line x1="564" y1="46" x2="588" y2="46" stroke="var(--muted-foreground)" stroke-width="1.8" marker-end="url(#arr)" />
+
+            <rect x="592" y="10" width="168" height="72" rx="10" fill="var(--card)" stroke="var(--chart-4)" stroke-width="1.5" />
+            <text x="676" y="34" text-anchor="middle" font-weight="700" fill="var(--chart-4)">④ 按需还原参数格子</text>
+            <text x="676" y="54" text-anchor="middle" fill="var(--muted-foreground)">自动识别第8格有无</text>
+            <text x="676" y="70" text-anchor="middle" fill="var(--muted-foreground)">也能一键切成普通参数</text>
+            <line x1="760" y1="46" x2="784" y2="46" stroke="var(--muted-foreground)" stroke-width="1.8" marker-end="url(#arr)" />
+
+            <rect x="788" y="10" width="166" height="72" rx="10" fill="var(--card)" stroke="var(--success)" stroke-width="1.5" />
+            <text x="871" y="34" text-anchor="middle" font-weight="700" fill="var(--success)">⑤ 原样装盒 + 出考题</text>
+            <text x="871" y="54" text-anchor="middle" fill="var(--muted-foreground)">输出芯片原生格式</text>
+            <text x="871" y="70" text-anchor="middle" fill="var(--muted-foreground)">附带 5 种刁钻压测题</text>
+          </g>
+        </svg>
+      </div>
+
+      <!-- 4 Plain Validation Tabs -->
+      <div class="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 text-xs whitespace-nowrap" role="tablist">
+        <button class="tab-btn px-3 py-1.5 rounded-lg border font-medium" data-vtab="l00" data-active="true" onclick="setValTab('l00')">常规层对比 (18/18 全过)</button>
+        <button class="tab-btn px-3 py-1.5 rounded-lg border font-medium" data-vtab="l09" data-active="false" onclick="setValTab('l09')">大半空白末层 (18/18 全过)</button>
+        <button class="tab-btn px-3 py-1.5 rounded-lg border font-medium" data-vtab="iter" data-active="false" onclick="setValTab('iter')">三次升级怎么做到 100%</button>
+        <button class="tab-btn px-3 py-1.5 rounded-lg border font-medium" data-vtab="xrank" data-active="false" onclick="setValTab('xrank')">跨芯片“盲考”结果</button>
+      </div>
+
+      <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 space-y-3 overflow-x-auto">
+        <div id="val-header" class="flex flex-wrap items-center justify-between gap-2 text-xs"></div>
+        <svg id="val-svg" viewBox="0 0 920 350" class="w-full min-w-[700px] h-auto block"></svg>
+        <div id="val-footer" class="text-xs text-[var(--muted-foreground)]"></div>
+      </div>
+    </section>
+
+    <!-- ==================== SECTION 5: PLAIN PLAYBOOK ==================== -->
+    <section id="sec-play" class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-5 sm:p-6 space-y-4">
+      <div>
+        <h2 class="text-lg font-bold text-[var(--foreground)]">5. 以后做测试，按需求对号入座</h2>
+        <p class="text-xs text-[var(--muted-foreground)] mt-0.5">不用背复杂参数——看你想测什么，选对应卡片即可（底部附工程师一键复制命令）。</p>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+        <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 flex flex-col justify-between gap-3">
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-sm font-semibold text-[var(--foreground)]">① 测新压缩算法“会不会压糊”</span>
+              <span class="px-2 py-0.5 rounded-full bg-[var(--card)] border border-[var(--border)] text-[var(--chart-1)] font-medium">全网综合模板</span>
+            </div>
+            <p class="text-[var(--muted-foreground)]">用全 8 卡 × 10 层的平均体检模板，重点盯着前面找出的 <strong>3 个刺头部位</strong>，看新算法能不能把 29 dB 的底线守住。</p>
+          </div>
+          <div class="flex items-center justify-between gap-2 bg-[var(--card)] border border-[var(--border)] rounded-lg px-3 py-2 font-mono">
+            <span class="truncate text-[var(--code-foreground)]">python3 scripts/gen_data.py --profiles ./output/profiles.json --key "bf16|step_0030|layer_all|ffn.experts.down_proj|activation|forward" --pack-mxfp8</span>
+            <button onclick="copyCmd(this)" data-cmd='python3 scripts/gen_data.py --profiles ./output/profiles.json --key "bf16|step_0030|layer_all|ffn.experts.down_proj|activation|forward" --pack-mxfp8' class="shrink-0 px-2 py-1 rounded border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)]">复制</button>
+          </div>
+        </div>
+
+        <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 flex flex-col justify-between gap-3">
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-sm font-semibold text-[var(--foreground)]">② 测极弱信号会不会归零、末层空白稳不稳</span>
+              <span class="px-2 py-0.5 rounded-full bg-[var(--card)] border border-[var(--border)] text-[var(--chart-2)] font-medium">单层精准模板</span>
+            </div>
+            <p class="text-[var(--muted-foreground)]">按具体楼层取模板，精确复现百万分之一超轻信号和最后一层 <strong>62.6% 连续全零</strong>的真实场景，不漏任何边界问题。</p>
+          </div>
+          <div class="flex items-center justify-between gap-2 bg-[var(--card)] border border-[var(--border)] rounded-lg px-3 py-2 font-mono">
+            <span class="truncate text-[var(--code-foreground)]">python3 scripts/gen_data.py --profiles ./output/profiles.json --key "bf16|step_0030|layer_09|rank_all|attn.wq_b|activation_grad|dgrad_and_wgrad"</span>
+            <button onclick="copyCmd(this)" data-cmd='python3 scripts/gen_data.py --profiles ./output/profiles.json --key "bf16|step_0030|layer_09|rank_all|attn.wq_b|activation_grad|dgrad_and_wgrad"' class="shrink-0 px-2 py-1 rounded border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)]">复制</button>
+          </div>
+        </div>
+
+        <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 flex flex-col justify-between gap-3">
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-sm font-semibold text-[var(--foreground)]">③ 测“充分训练很久之后”的普通参数</span>
+              <span class="px-2 py-0.5 rounded-full bg-[var(--card)] border border-[var(--border)] text-[var(--chart-3)] font-medium">关闭早期格子开关</span>
+            </div>
+            <p class="text-[var(--muted-foreground)]">关掉早期权重自带的格子红利，把参数变成完全连续平滑的真实状态（~30.5 dB），用更严格的标准考验算法稳健性。</p>
+          </div>
+          <div class="flex items-center justify-between gap-2 bg-[var(--card)] border border-[var(--border)] rounded-lg px-3 py-2 font-mono">
+            <span class="truncate text-[var(--code-foreground)]">python3 scripts/gen_data.py --profiles ./output/profiles.json --key "bf16|step_0030|layer_all|ffn.experts.down_proj|weights|forward" --no-preserve-fp8-grid</span>
+            <button onclick="copyCmd(this)" data-cmd='python3 scripts/gen_data.py --profiles ./output/profiles.json --key "bf16|step_0030|layer_all|ffn.experts.down_proj|weights|forward" --no-preserve-fp8-grid' class="shrink-0 px-2 py-1 rounded border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)]">复制</button>
+          </div>
+        </div>
+
+        <div class="bg-[var(--content)] border border-[var(--card-border)] rounded-xl p-4 flex flex-col justify-between gap-3">
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-sm font-semibold text-[var(--foreground)]">④ 给芯片和底层算子做“刁钻排雷压测”</span>
+              <span class="px-2 py-0.5 rounded-full bg-[var(--card)] border border-[var(--border)] text-[var(--warning)] font-medium">极限考题模式</span>
+            </div>
+            <p class="text-[var(--muted-foreground)]">专挑芯片最怕的怪题：卡在削顶线上的数、1 巨配 31 小、空专家 + 凑不齐 64 块、正负大数抵消计算（附带最高精度标准答案）。</p>
+          </div>
+          <div class="flex items-center justify-between gap-2 bg-[var(--card)] border border-[var(--border)] rounded-lg px-3 py-2 font-mono">
+            <span class="truncate text-[var(--code-foreground)]">python3 scripts/gen_data.py --mode stress --stress-kind moe_unaligned_groups --shape 512,2304 --pack-mxfp8 --quant-axis 0</span>
+            <button onclick="copyCmd(this)" data-cmd='python3 scripts/gen_data.py --mode stress --stress-kind moe_unaligned_groups --shape 512,2304 --pack-mxfp8 --quant-axis 0' class="shrink-0 px-2 py-1 rounded border border-[var(--border)] hover:border-[var(--primary)] text-[var(--foreground)]">复制</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="text-center text-xs text-[var(--muted-foreground)] pb-4">
+      全部数据来自 DeepSeek V4.1 真实训练捕获（2,400 份文件实测），已将专业指标转为通俗表述，数字全部真实无虚构。
+    </footer>
+  </div>
+
+<script>
+// ==================== REAL MEASURED DATA (PLAIN-LANGUAGE LABELS) ====================
+const RISK_DATA = {
+  1: [
+    { id: 'gu_g', name: '专家门控·改错', tech: 'gate_up_proj | activation_grad', role: 'grad', rms: '0.000008', absmax: '0.00068', kurt: 354.1, chan: 8.5, sqnr1: 29.45, sqnr2: 29.31, c1: 5.13, c2: 5.47, zf: '0.047%', clip: '0.69%', note: '竖切打包时尖刺冲到 5.47，小数被压成 0 的比例全网最高。', lx: -16, ly: 22, anchor: 'end' },
+    { id: 'dn_a', name: '专家·放大输出', tech: 'down_proj | activation', role: 'act', rms: '0.121', absmax: '6.66', kurt: 10051.1, chan: 18.7, sqnr1: 29.51, sqnr2: 30.36, c1: 5.22, c2: 4.57, zf: '0.008%', clip: '0.82%', note: '两路信号相乘放大，极端怪数破万，而且只往正方向冒巨刺。', lx: -24, ly: 18, anchor: 'end' },
+    { id: 'dn_g', name: '专家输出·改错', tech: 'down_proj | activation_grad', role: 'grad', rms: '0.000028', absmax: '0.00123', kurt: 62.3, chan: 3.5, sqnr1: 30.47, sqnr2: 29.65, c1: 3.34, c2: 5.31, zf: '0.007%', clip: '0.72%', note: '横着压很清楚，但竖着压清晰度直接掉 0.82 dB。', lx: -16, ly: -16, anchor: 'end' },
+    { id: 'wb_g', name: '注意力展开·改错', tech: 'attn.wq_b | activation_grad', role: 'grad', rms: '0.000002', absmax: '0.00024', kurt: 4659.7, chan: 30.6, sqnr1: 30.41, sqnr2: 29.65, c1: 3.66, c2: 5.45, zf: '0.004%', clip: '0.71%', note: '声音轻到百万分之二，且各特征通道冷热差 30.6 倍！', lx: -24, ly: -40, anchor: 'end' },
+    { id: 'wa_g', name: '注意力前置·改错', tech: 'attn.wq_a | activation_grad', role: 'grad', rms: '0.00021', absmax: '0.00421', kurt: 70.3, chan: 3.2, sqnr1: 30.50, sqnr2: 29.71, c1: 3.39, c2: 5.36, zf: '0.003%', clip: '0.71%', note: '整体较温和，但竖着打包时仍容易被单个大改错值带偏。', lx: -16, ly: -56, anchor: 'end' },
+    { id: 'wb_a', name: '注意力展开·思考', tech: 'attn.wq_b | activation', role: 'act', rms: '1.06', absmax: '11.26', kurt: 12.8, chan: 5.0, sqnr1: 30.28, sqnr2: 30.81, c1: 4.32, c2: 3.17, zf: '0.001%', clip: '0.99%', note: '全网“嗓门”最响亮（平均约 1.06），整体表现比较稳健。', lx: 16, ly: 4, anchor: 'start' },
+    { id: 'wa_a', name: '注意力前置·思考', tech: 'attn.wq_a | activation', role: 'act', rms: '0.031', absmax: '0.56', kurt: 72.4, chan: 7.5, sqnr1: 30.28, sqnr2: 30.72, c1: 3.76, c2: 3.18, zf: '0.001%', clip: '0.93%', note: '有几条固定的特征通道总是偏大（7.5 倍），带轻微负偏。', lx: 0, ly: 26, anchor: 'middle' },
+    { id: 'gu_a', name: '专家入口·思考', tech: 'gate_up_proj | activation', role: 'act', rms: '0.263', absmax: '2.07', kurt: 0.4, chan: 3.4, sqnr1: 30.53, sqnr2: 30.74, c1: 3.40, c2: 3.16, zf: '0.001%', clip: '0.99%', note: '全网最“乖巧平滑”的数据，本身很好压，难点全在分工不均。', lx: 14, ly: -12, anchor: 'start' },
+  ],
+  15: [
+    { id: 'gu_g', name: '专家门控·改错', tech: 'gate_up_proj | activation_grad', role: 'grad', rms: '0.000003', absmax: '0.00039', kurt: 649.3, chan: 10.8, sqnr1: 29.49, sqnr2: 29.25, c1: 5.11, c2: 5.47, zf: '0.066%', clip: '0.68%', note: '小数被压成 0 的比例飙到 0.066%（全网峰值），极端值翻倍。', lx: -16, ly: 32, anchor: 'end' },
+    { id: 'dn_a', name: '专家·放大输出', tech: 'down_proj | activation', role: 'act', rms: '0.122', absmax: '7.56', kurt: 12629.3, chan: 18.4, sqnr1: 29.21, sqnr2: 30.03, c1: 5.20, c2: 4.60, zf: '0.008%', clip: '0.80%', note: '极端怪数冲到全网最高 12,629，横切清晰度跌到 29.21 dB。', lx: -28, ly: -18, anchor: 'end' },
+    { id: 'dn_g', name: '专家输出·改错', tech: 'down_proj | activation_grad', role: 'grad', rms: '0.000010', absmax: '0.00057', kurt: 78.2, chan: 3.6, sqnr1: 30.50, sqnr2: 29.63, c1: 3.35, c2: 5.27, zf: '0.015%', clip: '0.74%', note: '信号音量比刚起步缩水 2.8 倍，小数归零比例翻倍。', lx: -16, ly: -16, anchor: 'end' },
+    { id: 'wb_g', name: '注意力展开·改错', tech: 'attn.wq_b | activation_grad', role: 'grad', rms: '0.000001', absmax: '0.00010', kurt: 1003.0, chan: 22.0, sqnr1: 30.43, sqnr2: 29.67, c1: 3.68, c2: 4.96, zf: '0.030%', clip: '0.71%', note: '掉到百万分之一超轻信号，且末层有 62.6% 整行全零。', lx: -20, ly: 22, anchor: 'end' },
+    { id: 'wa_g', name: '注意力前置·改错', tech: 'attn.wq_a | activation_grad', role: 'grad', rms: '0.00013', absmax: '0.00278', kurt: 60.9, chan: 3.6, sqnr1: 30.44, sqnr2: 29.73, c1: 3.39, c2: 4.69, zf: '0.015%', clip: '0.71%', note: '末层出现 26.8% 全零行，竖着压清晰度 29.73 dB。', lx: -14, ly: -26, anchor: 'end' },
+    { id: 'wb_a', name: '注意力展开·思考', tech: 'attn.wq_b | activation', role: 'act', rms: '1.06', absmax: '11.47', kurt: 14.2, chan: 5.0, sqnr1: 30.24, sqnr2: 30.80, c1: 4.32, c2: 3.13, zf: '0.001%', clip: '0.99%', note: '因为刚做过音量统一处理，全网 10 层都很稳定。', lx: 16, ly: 4, anchor: 'start' },
+    { id: 'wa_a', name: '注意力前置·思考', tech: 'attn.wq_a | activation', role: 'act', rms: '0.030', absmax: '0.58', kurt: 56.7, chan: 7.7, sqnr1: 30.23, sqnr2: 30.73, c1: 3.79, c2: 3.16, zf: '0.001%', clip: '0.92%', note: '冷热通道差 7.7 倍，跨步表现非常稳定。', lx: 0, ly: 26, anchor: 'middle' },
+    { id: 'gu_a', name: '专家入口·思考', tech: 'gate_up_proj | activation', role: 'act', rms: '0.263', absmax: '1.89', kurt: 0.4, chan: 3.2, sqnr1: 30.52, sqnr2: 30.76, c1: 3.41, c2: 3.16, zf: '0.001%', clip: '0.96%', note: '依然是最乖巧平滑的数据，怎么压都很清晰。', lx: 14, ly: -12, anchor: 'start' },
+  ],
+  30: [
+    { id: 'gu_g', name: '专家门控·改错', tech: 'gate_up_proj | activation_grad', role: 'grad', rms: '0.000003', absmax: '0.00059', kurt: 2195.9, chan: 14.9, sqnr1: 29.47, sqnr2: 29.04, c1: 5.12, c2: 5.51, zf: '0.043%', clip: '0.69%', note: '头号危险部位！清晰度垫底（29.04 dB），尖刺 5.51 紧贴物理极限。', lx: -20, ly: 4, anchor: 'end' },
+    { id: 'dn_g', name: '专家输出·改错', tech: 'down_proj | activation_grad', role: 'grad', rms: '0.000009', absmax: '0.00069', kurt: 297.4, chan: 4.8, sqnr1: 30.48, sqnr2: 29.29, c1: 3.35, c2: 5.36, zf: '0.009%', clip: '0.74%', note: '极端异常值比第 1 步涨了近 5 倍，竖切清晰度跌到 29.29 dB。', lx: -18, ly: 6, anchor: 'end' },
+    { id: 'dn_a', name: '专家·放大输出', tech: 'down_proj | activation', role: 'act', rms: '0.122', absmax: '8.79', kurt: 10909.1, chan: 17.7, sqnr1: 29.54, sqnr2: 30.34, c1: 5.21, c2: 4.64, zf: '0.007%', clip: '0.81%', note: '思考阶段头号刺头：最大尖刺一路涨到 8.79（比平均大 73 倍）。', lx: -26, ly: 6, anchor: 'end' },
+    { id: 'wb_g', name: '注意力展开·改错', tech: 'attn.wq_b | activation_grad', role: 'grad', rms: '0.000001', absmax: '0.00005', kurt: 2058.8, chan: 25.2, sqnr1: 30.43, sqnr2: 29.65, c1: 3.62, c2: 5.17, zf: '0.014%', clip: '0.74%', note: '百万分之一极弱信号 + 25 倍通道冷热差，最怕下溢消失。', lx: 22, ly: -12, anchor: 'start' },
+    { id: 'wa_g', name: '注意力前置·改错', tech: 'attn.wq_a | activation_grad', role: 'grad', rms: '0.000056', absmax: '0.00102', kurt: 59.0, chan: 3.1, sqnr1: 30.50, sqnr2: 29.76, c1: 3.40, c2: 5.04, zf: '0.011%', clip: '0.74%', note: '音量比刚起步缩水 3.7 倍，且末层有 41.6% 全零行。', lx: -16, ly: -20, anchor: 'end' },
+    { id: 'wb_a', name: '注意力展开·思考', tech: 'attn.wq_b | activation', role: 'act', rms: '1.06', absmax: '11.62', kurt: 12.5, chan: 4.8, sqnr1: 30.20, sqnr2: 30.76, c1: 4.33, c2: 3.14, zf: '0.001%', clip: '0.98%', note: '声音响亮稳定，但在较平滑方向有近 1% 的大数碰到削顶线。', lx: 16, ly: 4, anchor: 'start' },
+    { id: 'wa_a', name: '注意力前置·思考', tech: 'attn.wq_a | activation', role: 'act', rms: '0.030', absmax: '0.59', kurt: 54.4, chan: 7.4, sqnr1: 30.28, sqnr2: 30.72, c1: 3.77, c2: 3.19, zf: '0.001%', clip: '0.90%', note: '有固定离群通道（7.4 倍），整体属于中度刺头。', lx: 0, ly: 26, anchor: 'middle' },
+    { id: 'gu_a', name: '专家入口·思考', tech: 'gate_up_proj | activation', role: 'act', rms: '0.263', absmax: '1.94', kurt: 0.3, chan: 3.2, sqnr1: 30.53, sqnr2: 30.75, c1: 3.40, c2: 3.17, zf: '0.001%', clip: '0.96%', note: '全网最温和听话的数据，双方向清晰度稳在 30.5 dB 以上。', lx: 14, ly: -12, anchor: 'start' },
+  ]
+};
+
+const LOSS_STEPS = [
+  0.098, 1.767, 1.961, 1.290, 1.658, 1.850, 1.328, 1.698,
+  1.347, 0.553, 0.524, 0.586, 0.754, 0.692, 0.770, 0.920,
+  0.881, 0.826, 0.944, 0.842, 1.002, 0.993, 1.032, 1.116
+];
+
+let currentStep = 30;
+let selectedId = 'gu_g';
+let currentDrift = 'kurt';
+let currentValTab = 'l00';
+
+function svgEl(tag, attrs = {}, text = null) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+  if (text !== null) el.textContent = text;
+  return el;
+}
+
+// ==================== 1. RISK RADAR + INSPECTOR + DUMBBELL ====================
+function setRiskStep(step) {
+  currentStep = step;
+  document.querySelectorAll('[data-step]').forEach(b => {
+    b.setAttribute('data-active', Number(b.dataset.step) === step ? 'true' : 'false');
+  });
+  renderRiskRadar();
+  renderDumbbell();
+}
+
+function renderRiskRadar() {
+  const svg = document.getElementById('risk-radar-svg');
+  svg.innerHTML = '';
+  const data = RISK_DATA[currentStep];
+  const pad = { l: 58, r: 26, t: 24, b: 48 };
+  const W = 660, H = 390;
+  const xMin = 3.0, xMax = 5.85, yMin = 28.85, yMax = 30.80;
+  const sx = x => pad.l + (x - xMin) / (xMax - xMin) * (W - pad.l - pad.r);
+  const sy = y => pad.t + (yMax - y) / (yMax - yMin) * (H - pad.t - pad.b);
+
+  // Danger zone shading
+  const qx = sx(4.6), qy = sy(29.85);
+  svg.appendChild(svgEl('rect', {
+    x: qx, y: qy, width: W - pad.r - qx, height: H - pad.b - qy,
+    rx: 8, fill: 'var(--error)', 'fill-opacity': '0.08'
+  }));
+  svg.appendChild(svgEl('text', {
+    x: qx + 10, y: H - pad.b - 10, 'text-anchor': 'start',
+    'font-size': 12, 'font-weight': 600, fill: 'var(--error)', 'fill-opacity': '0.88'
+  }, '高危区：容易压糊 + 尖刺极猛'));
+
+  // Grid
+  [29.0, 29.5, 30.0, 30.5].forEach(y => {
+    const py = sy(y);
+    svg.appendChild(svgEl('line', { x1: pad.l, y1: py, x2: W - pad.r, y2: py, stroke: 'var(--border)', 'stroke-dasharray': '3 3' }));
+    svg.appendChild(svgEl('text', { x: pad.l - 10, y: py + 4, 'text-anchor': 'end', 'font-size': 12, fill: 'var(--muted-foreground)', 'font-family': 'monospace' }, y.toFixed(1)));
+  });
+  [3.0, 3.5, 4.0, 4.5, 5.0, 5.5].forEach(x => {
+    const px = sx(x);
+    svg.appendChild(svgEl('line', { x1: px, y1: pad.t, x2: px, y2: H - pad.b, stroke: 'var(--border)', 'stroke-dasharray': '3 3' }));
+    svg.appendChild(svgEl('text', { x: px, y: H - pad.b + 20, 'text-anchor': 'middle', 'font-size': 12, fill: 'var(--muted-foreground)', 'font-family': 'monospace' }, x.toFixed(1)));
+  });
+
+  svg.appendChild(svgEl('line', { x1: pad.l, y1: H - pad.b, x2: W - pad.r, y2: H - pad.b, stroke: 'var(--border)', 'stroke-width': 1.5 }));
+  svg.appendChild(svgEl('line', { x1: pad.l, y1: pad.t, x2: pad.l, y2: H - pad.b, stroke: 'var(--border)', 'stroke-width': 1.5 }));
+
+  svg.appendChild(svgEl('text', { x: (pad.l + W - pad.r) / 2, y: H - 8, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 600, fill: 'var(--foreground)' }, '组内“鹤立鸡群”尖刺指数（越靠右越容易 1 个大数压扁 31 个小数）'));
+  svg.appendChild(svgEl('text', { x: 16, y: (pad.t + H - pad.b) / 2, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 600, fill: 'var(--foreground)', transform: `rotate(-90 16 ${(pad.t + H - pad.b) / 2})` }, '压缩后清晰度 dB（越低越糊）'));
+
+  const limitX = sx(5.657);
+  svg.appendChild(svgEl('line', { x1: limitX, y1: pad.t, x2: limitX, y2: H - pad.b, stroke: 'var(--warning)', 'stroke-width': 2, 'stroke-dasharray': '6 4' }));
+  svg.appendChild(svgEl('text', { x: limitX - 6, y: pad.t + 16, 'text-anchor': 'end', 'font-size': 12, 'font-weight': 600, fill: 'var(--warning)' }, '物理上限 5.66'));
+
+  const ordered = [...data].sort((a, b) => b.kurt - a.kurt);
+  ordered.forEach(d => {
+    const cx = sx(Math.max(d.c1, d.c2));
+    const cy = sy(Math.min(d.sqnr1, d.sqnr2));
+    const r = Math.max(8, Math.min(24, 7 + Math.log10(d.kurt + 1) * 4.1));
+    const color = d.role === 'grad' ? 'var(--error)' : 'var(--chart-1)';
+    const isSel = d.id === selectedId;
+
+    const lx = cx + d.lx, ly = cy + d.ly;
+    if (Math.hypot(d.lx, d.ly) > r + 14) {
+      svg.appendChild(svgEl('line', {
+        x1: cx, y1: cy, x2: lx + (d.anchor === 'end' ? 4 : -4), y2: ly - 4,
+        stroke: 'var(--muted-foreground)', 'stroke-width': 1, 'stroke-dasharray': '2 2', 'stroke-opacity': '0.6'
+      }));
+    }
+
+    const g = svgEl('g', { class: 'svg-interactive' });
+    if (isSel) {
+      g.appendChild(svgEl('circle', { cx, cy, r: r + 5, fill: 'none', stroke: color, 'stroke-width': 2.5, 'stroke-opacity': '0.85' }));
+    }
+    g.appendChild(svgEl('circle', { cx, cy, r, fill: color, 'fill-opacity': isSel ? '0.45' : '0.26', stroke: color, 'stroke-width': isSel ? 2.5 : 1.8 }));
+    g.appendChild(svgEl('circle', { cx, cy, r: 3, fill: color }));
+    g.appendChild(svgEl('text', {
+      x: lx, y: ly, 'text-anchor': d.anchor, 'font-size': 12,
+      'font-weight': isSel ? 700 : 500, fill: isSel ? 'var(--foreground)' : 'var(--muted-foreground)'
+    }, d.name));
+
+    g.addEventListener('click', () => { selectedId = d.id; renderRiskRadar(); });
+    g.addEventListener('mouseenter', () => { if (selectedId !== d.id) { selectedId = d.id; renderRiskRadar(); } });
+    svg.appendChild(g);
+  });
+
+  renderInspector();
+}
+
+function renderInspector() {
+  const box = document.getElementById('risk-inspector');
+  const d = RISK_DATA[currentStep].find(x => x.id === selectedId) || RISK_DATA[currentStep][0];
+  const badgeBg = d.role === 'grad' ? 'var(--error)' : 'var(--chart-1)';
+  const roleLabel = d.role === 'grad' ? '改错信号' : '思考数据';
+  box.innerHTML = `
+    <div class="flex items-start justify-between gap-2">
+      <div>
+        <div class="text-xs text-[var(--muted-foreground)]">第 ${currentStep} 步 · 当前选中部位</div>
+        <div class="text-base font-bold text-[var(--foreground)] mt-0.5">${d.name}</div>
+        <div class="text-xs font-mono text-[var(--muted-foreground)]">${d.tech}</div>
+      </div>
+      <span class="px-2 py-0.5 rounded-full text-xs font-medium shrink-0" style="background:color-mix(in srgb, ${badgeBg} 16%, transparent);color:${badgeBg}">${roleLabel}</span>
+    </div>
+    <div class="grid grid-cols-2 gap-2 text-xs">
+      <div class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+        <div class="text-[var(--muted-foreground)]">横切 / 竖切清晰度</div>
+        <div class="font-mono font-bold text-sm text-[var(--foreground)] mt-0.5">${d.sqnr1.toFixed(2)} / ${d.sqnr2.toFixed(2)}</div>
+      </div>
+      <div class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+        <div class="text-[var(--muted-foreground)]">尖刺指数 (上限5.66)</div>
+        <div class="font-mono font-bold text-sm text-[var(--foreground)] mt-0.5">${d.c1.toFixed(2)} / ${d.c2.toFixed(2)}</div>
+      </div>
+      <div class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+        <div class="text-[var(--muted-foreground)]">平均大小 / 最大极值</div>
+        <div class="font-mono font-semibold text-[var(--foreground)] mt-0.5">${d.rms} / ${d.absmax}</div>
+      </div>
+      <div class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+        <div class="text-[var(--muted-foreground)]">通道冷热差距</div>
+        <div class="font-mono font-semibold text-[var(--foreground)] mt-0.5">${d.chan.toFixed(1)} 倍</div>
+      </div>
+      <div class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+        <div class="text-[var(--muted-foreground)]">小数被压成零</div>
+        <div class="font-mono font-semibold text-[var(--foreground)] mt-0.5">${d.zf}</div>
+      </div>
+      <div class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)]">
+        <div class="text-[var(--muted-foreground)]">大数被削平封顶</div>
+        <div class="font-mono font-semibold text-[var(--foreground)] mt-0.5">${d.clip}</div>
+      </div>
+    </div>
+    <div class="p-2.5 rounded-lg bg-[var(--card)] border border-[var(--border)] text-xs text-[var(--foreground)] leading-relaxed">
+      <strong class="text-[var(--primary)]">白话结论：</strong>${d.note}
+    </div>
+  `;
+}
+
+function renderDumbbell() {
+  const svg = document.getElementById('dumbbell-svg');
+  svg.innerHTML = '';
+  const data = RISK_DATA[currentStep];
+  const pad = { l: 130, r: 50, t: 16, b: 34 };
+  const W = 600, H = 265;
+  const xMin = 28.8, xMax = 31.0;
+  const sx = x => pad.l + (x - xMin) / (xMax - xMin) * (W - pad.l - pad.r);
+  const rowH = (H - pad.t - pad.b) / data.length;
+
+  [29.0, 29.5, 30.0, 30.5, 31.0].forEach(v => {
+    const px = sx(v);
+    svg.appendChild(svgEl('line', { x1: px, y1: pad.t, x2: px, y2: H - pad.b, stroke: 'var(--border)', 'stroke-dasharray': '3 3' }));
+    svg.appendChild(svgEl('text', { x: px, y: H - 10, 'text-anchor': 'middle', 'font-size': 12, fill: 'var(--muted-foreground)', 'font-family': 'monospace' }, v.toFixed(1)));
+  });
+
+  data.forEach((d, i) => {
+    const cy = pad.t + i * rowH + rowH / 2;
+    const x1 = sx(d.sqnr1), x2 = sx(d.sqnr2);
+    svg.appendChild(svgEl('text', { x: pad.l - 10, y: cy + 4, 'text-anchor': 'end', 'font-size': 12, fill: d.role === 'grad' ? 'var(--foreground)' : 'var(--muted-foreground)', 'font-weight': d.id === selectedId ? 700 : 500 }, d.name));
+    svg.appendChild(svgEl('line', { x1: Math.min(x1, x2), y1: cy, x2: Math.max(x1, x2), y2: cy, stroke: d.sqnr2 < d.sqnr1 ? 'var(--error)' : 'var(--chart-1)', 'stroke-width': 3, 'stroke-opacity': '0.55' }));
+    svg.appendChild(svgEl('circle', { cx: x1, cy, r: 5.5, fill: 'var(--chart-1)' }));
+    svg.appendChild(svgEl('circle', { cx: x2, cy, r: 5.5, fill: 'var(--chart-4)' }));
+    const diff = d.sqnr2 - d.sqnr1;
+    svg.appendChild(svgEl('text', { x: W - 4, y: cy + 4, 'text-anchor': 'end', 'font-size': 12, 'font-family': 'monospace', fill: diff < 0 ? 'var(--error)' : 'var(--chart-1)' }, (diff >= 0 ? '+' : '') + diff.toFixed(2)));
+  });
+}
+
+// ==================== 2. LOSS CURVE + STEP DRIFT ====================
+function renderLossCurve() {
+  const svg = document.getElementById('loss-curve-svg');
+  svg.innerHTML = '';
+  const pad = { l: 52, r: 22, t: 24, b: 38 };
+  const W = 560, H = 280;
+  const sx = s => pad.l + (s - 1) / 23 * (W - pad.l - pad.r);
+  const sy = v => pad.t + (2.2 - v) / 2.2 * (H - pad.t - pad.b);
+
+  [0, 0.5, 1.0, 1.5, 2.0].forEach(v => {
+    const py = sy(v);
+    svg.appendChild(svgEl('line', { x1: pad.l, y1: py, x2: W - pad.r, y2: py, stroke: 'var(--border)', 'stroke-dasharray': v === 0 ? 'none' : '3 3' }));
+    svg.appendChild(svgEl('text', { x: pad.l - 8, y: py + 4, 'text-anchor': 'end', 'font-size': 12, fill: 'var(--muted-foreground)', 'font-family': 'monospace' }, v.toFixed(1) + '%'));
+  });
+  [1, 5, 10, 15, 20, 24].forEach(s => {
+    const px = sx(s);
+    svg.appendChild(svgEl('text', { x: px, y: H - 12, 'text-anchor': 'middle', 'font-size': 12, fill: 'var(--muted-foreground)' }, '第' + s + '步'));
+  });
+
+  const thY = sy(0.5);
+  svg.appendChild(svgEl('line', { x1: pad.l, y1: thY, x2: W - pad.r, y2: thY, stroke: 'var(--success)', 'stroke-width': 1.8, 'stroke-dasharray': '5 3' }));
+  svg.appendChild(svgEl('text', { x: W - pad.r - 4, y: thY - 6, 'text-anchor': 'end', 'font-size': 12, 'font-weight': 600, fill: 'var(--success)' }, '0.5% 合格线'));
+
+  const meanY = sy(1.047);
+  svg.appendChild(svgEl('line', { x1: pad.l, y1: meanY, x2: W - pad.r, y2: meanY, stroke: 'var(--warning)', 'stroke-width': 1.6, 'stroke-dasharray': '4 4' }));
+  svg.appendChild(svgEl('text', { x: W - pad.r - 4, y: meanY - 6, 'text-anchor': 'end', 'font-size': 12, 'font-weight': 600, fill: 'var(--warning)' }, '30步平均 1.05%'));
+
+  const pts = LOSS_STEPS.map((v, i) => [sx(i + 1), sy(v)]);
+  const areaD = `M ${pts[0][0]} ${sy(0)} ` + pts.map(p => `L ${p[0]} ${p[1]}`).join(' ') + ` L ${pts[pts.length - 1][0]} ${sy(0)} Z`;
+  svg.appendChild(svgEl('path', { d: areaD, fill: 'var(--chart-1)', 'fill-opacity': '0.14' }));
+  svg.appendChild(svgEl('polyline', { points: pts.map(p => p.join(',')).join(' '), fill: 'none', stroke: 'var(--chart-1)', 'stroke-width': 2.5, 'stroke-linejoin': 'round' }));
+
+  const callouts = { 1: { dy: -12, txt: '0.10%', anchor: 'start' }, 3: { dy: -10, txt: '1.96% 最高', anchor: 'start' }, 11: { dy: 20, txt: '0.52%', anchor: 'middle' }, 15: { dy: -12, txt: '第15步 0.77%', anchor: 'middle' }, 24: { dy: -10, txt: '1.12%', anchor: 'end' } };
+  const readout = document.getElementById('loss-hover-readout');
+  LOSS_STEPS.forEach((v, i) => {
+    const step = i + 1;
+    const [cx, cy] = pts[i];
+    const isKey = step in callouts;
+    const dot = svgEl('circle', {
+      cx, cy, r: isKey ? 4.8 : 3.4, class: 'svg-interactive',
+      fill: v > 0.5 ? (step === 3 ? 'var(--error)' : 'var(--chart-1)') : 'var(--success)',
+      stroke: 'var(--card)', 'stroke-width': 1.5
+    });
+    dot.addEventListener('mouseenter', () => { readout.textContent = `第 ${step} 步误差: ${v.toFixed(2)}% ${v <= 0.5 ? '(达标)' : '(超标)'}`; });
+    svg.appendChild(dot);
+    if (isKey) {
+      const c = callouts[step];
+      svg.appendChild(svgEl('text', { x: cx + (c.anchor === 'start' ? 5 : 0), y: cy + c.dy, 'text-anchor': c.anchor, 'font-size': 12, 'font-weight': 600, fill: step === 3 ? 'var(--error)' : 'var(--foreground)' }, c.txt));
+    }
+  });
+}
+
+function setDriftMode(mode) {
+  currentDrift = mode;
+  document.querySelectorAll('[data-drift]').forEach(b => {
+    b.setAttribute('data-active', b.dataset.drift === mode ? 'true' : 'false');
+  });
+  renderDriftChart();
+}
+
+function renderDriftChart() {
+  const svg = document.getElementById('drift-svg');
+  const cap = document.getElementById('drift-caption');
+  svg.innerHTML = '';
+  const W = 560, H = 270;
+
+  if (currentDrift === 'kurt') {
+    const rows = [
+      { label: '专家·放大输出', v: [10051, 12629, 10909], tag: '一直破万' },
+      { label: '专家门控·改错', v: [354, 649, 2196], tag: '暴涨 +520%' },
+      { label: '注意力展开·改错', v: [4660, 1003, 2059], tag: '千级剧烈震荡' },
+      { label: '专家输出·改错', v: [62, 78, 297], tag: '暴涨 +377%' },
+      { label: '注意力前置·思考', v: [72, 57, 54], tag: '平稳中度刺头' },
+    ];
+    const pad = { l: 122, r: 96, t: 26, b: 28 };
+    const sx = val => pad.l + (Math.log10(Math.max(val, 1)) / 4.3) * (W - pad.l - pad.r);
+    const colors = ['var(--chart-2)', 'var(--chart-3)', 'var(--error)'];
+    ['第1步', '第15步', '第30步'].forEach((lb, j) => {
+      svg.appendChild(svgEl('rect', { x: pad.l + j * 86, y: 4, width: 12, height: 10, rx: 2, fill: colors[j] }));
+      svg.appendChild(svgEl('text', { x: pad.l + j * 86 + 16, y: 13, 'font-size': 12, fill: 'var(--muted-foreground)' }, lb));
+    });
+    [10, 100, 1000, 10000].forEach(tick => {
+      const px = sx(tick);
+      svg.appendChild(svgEl('line', { x1: px, y1: pad.t, x2: px, y2: H - pad.b, stroke: 'var(--border)', 'stroke-dasharray': '3 3' }));
+      svg.appendChild(svgEl('text', { x: px, y: H - 8, 'text-anchor': 'middle', 'font-size': 12, fill: 'var(--muted-foreground)' }, tick >= 1000 ? (tick / 1000) + '千' : String(tick)));
+    });
+    const rowH = (H - pad.t - pad.b) / rows.length;
+    rows.forEach((r, i) => {
+      const y0 = pad.t + i * rowH + 6;
+      svg.appendChild(svgEl('text', { x: pad.l - 10, y: y0 + 18, 'text-anchor': 'end', 'font-size': 12, 'font-weight': 600, fill: 'var(--foreground)' }, r.label));
+      r.v.forEach((val, j) => {
+        svg.appendChild(svgEl('rect', { x: pad.l, y: y0 + j * 10, width: Math.max(4, sx(val) - pad.l), height: 8, rx: 3, fill: colors[j], 'fill-opacity': j === 2 ? '0.92' : '0.7' }));
+      });
+      svg.appendChild(svgEl('text', { x: W - 4, y: y0 + 18, 'text-anchor': 'end', 'font-size': 12, 'font-weight': 600, fill: r.tag.includes('+') ? 'var(--error)' : 'var(--muted-foreground)' }, r.tag));
+    });
+    cap.innerHTML = '<strong>为什么不能只测第 1 步？</strong>训练到第 30 步时，专家改错信号的极端尖刺暴涨了 5 倍多，越往后越考验芯片！';
+  } else if (currentDrift === 'rms') {
+    const rows = [
+      { label: '注意力展开·思考', s1: 1.057, s30: 1.061, c: 'var(--chart-1)', txt: '约 1.06 (大喊)' },
+      { label: '专家入口·思考', s1: 0.263, s30: 0.263, c: 'var(--chart-1)', txt: '约 0.26' },
+      { label: '专家·放大输出', s1: 0.121, s30: 0.122, c: 'var(--chart-1)', txt: '约 0.12' },
+      { label: '注意力前置·思考', s1: 0.0306, s30: 0.0304, c: 'var(--chart-1)', txt: '约 0.03' },
+      { label: '注意力前置·改错', s1: 2.06e-4, s30: 5.6e-5, c: 'var(--error)', txt: '降 3.7 倍' },
+      { label: '专家输出·改错', s1: 2.8e-5, s30: 9.0e-6, c: 'var(--error)', txt: '降 3.1 倍' },
+      { label: '专家门控·改错', s1: 8.0e-6, s30: 3.0e-6, c: 'var(--error)', txt: '降 2.7 倍' },
+      { label: '注意力展开·改错', s1: 2.0e-6, s30: 1.0e-6, c: 'var(--error)', txt: '百万分之一(耳语)' },
+    ];
+    const pad = { l: 118, r: 108, t: 18, b: 32 };
+    const sx = val => pad.l + ((Math.log10(val) - (-6.3)) / (0.4 - (-6.3))) * (W - pad.l - pad.r);
+    [-6, -4, -2, 0].forEach(exp => {
+      const px = sx(Math.pow(10, exp));
+      svg.appendChild(svgEl('line', { x1: px, y1: pad.t, x2: px, y2: H - pad.b, stroke: 'var(--border)', 'stroke-dasharray': '3 3' }));
+      const lbl = exp === 0 ? '1' : exp === -2 ? '0.01' : exp === -4 ? '万分之一' : '百万分之一';
+      svg.appendChild(svgEl('text', { x: px, y: H - 10, 'text-anchor': 'middle', 'font-size': 12, fill: 'var(--muted-foreground)' }, lbl));
+    });
+    const rowH = (H - pad.t - pad.b) / rows.length;
+    rows.forEach((r, i) => {
+      const cy = pad.t + i * rowH + rowH / 2;
+      const x1 = sx(r.s1), x30 = sx(r.s30);
+      svg.appendChild(svgEl('text', { x: pad.l - 8, y: cy + 4, 'text-anchor': 'end', 'font-size': 12, fill: 'var(--foreground)' }, r.label));
+      if (Math.abs(x1 - x30) > 3) {
+        svg.appendChild(svgEl('line', { x1, y1: cy, x2: x30, y2: cy, stroke: r.c, 'stroke-width': 2.5, 'stroke-opacity': '0.55' }));
+        svg.appendChild(svgEl('circle', { cx: x1, cy, r: 4, fill: 'var(--card)', stroke: r.c, 'stroke-width': 1.8 }));
+      }
+      svg.appendChild(svgEl('circle', { cx: x30, cy, r: 5.5, fill: r.c }));
+      svg.appendChild(svgEl('text', { x: W - 4, y: cy + 4, 'text-anchor': 'end', 'font-size': 12, fill: 'var(--muted-foreground)' }, r.txt));
+    });
+    cap.innerHTML = '<strong>从“大喊”到“耳语”差了一百万倍</strong>：空心点是第 1 步，实心点是第 30 步——改错信号越练越轻，压缩时越容易直接变成 0。';
+  } else {
+    svg.appendChild(svgEl('text', { x: 14, y: 20, 'font-size': 12, 'font-weight': 700, fill: 'var(--foreground)' }, '专家放大输出：最大尖刺涨 32%'));
+    [{ s: '第1步', v: 6.66, c: 'var(--chart-2)' }, { s: '第15步', v: 7.56, c: 'var(--chart-3)' }, { s: '第30步', v: 8.79, c: 'var(--error)' }].forEach((b, i) => {
+      const bx = 26 + i * 74, bh = (b.v / 10) * 165, by = 225 - bh;
+      svg.appendChild(svgEl('rect', { x: bx, y: by, width: 46, height: bh, rx: 6, fill: b.c, 'fill-opacity': '0.85' }));
+      svg.appendChild(svgEl('text', { x: bx + 23, y: by - 8, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, 'font-family': 'monospace', fill: 'var(--foreground)' }, b.v.toFixed(2)));
+      svg.appendChild(svgEl('text', { x: bx + 23, y: 246, 'text-anchor': 'middle', 'font-size': 12, fill: 'var(--muted-foreground)' }, b.s));
+    });
+    svg.appendChild(svgEl('line', { x1: 266, y1: 12, x2: 266, y2: 256, stroke: 'var(--border)' }));
+    svg.appendChild(svgEl('text', { x: 286, y: 20, 'font-size': 12, 'font-weight': 700, fill: 'var(--foreground)' }, '专家记忆参数：从无损松动到 69 dB'));
+    [{ s: '第1步', v: 343.7, h: 165, c: 'var(--success)' }, { s: '第15步', v: 70.0, h: 76, c: 'var(--chart-1)' }, { s: '第30步', v: 69.2, h: 74, c: 'var(--chart-1)' }].forEach((b, i) => {
+      const bx = 300 + i * 82, by = 225 - b.h;
+      svg.appendChild(svgEl('rect', { x: bx, y: by, width: 52, height: b.h, rx: 6, fill: b.c, 'fill-opacity': '0.85' }));
+      svg.appendChild(svgEl('text', { x: bx + 26, y: by - 8, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, 'font-family': 'monospace', fill: 'var(--foreground)' }, b.v.toFixed(1)));
+      svg.appendChild(svgEl('text', { x: bx + 26, y: 246, 'text-anchor': 'middle', 'font-size': 12, fill: 'var(--muted-foreground)' }, b.s));
+    });
+    cap.innerHTML = '<strong>一升一降</strong>：一边是前向尖刺不断冲高，另一边是模型参数逐步脱离初始刻度格子。';
+  }
+}
+
+// ==================== 3. MOE GAUGES ====================
+function renderMoeGauges() {
+  const wrap = document.getElementById('moe-gauges');
+  const items = [
+    { val: '90.6%', pct: 90.6, label: '凑不齐 64 整块', sub: '需硬件补白对齐', color: 'var(--error)' },
+    { val: '89.1%', pct: 89.1, label: '凑不齐 32 整块', sub: '小尾巴非常普遍', color: 'var(--warning)' },
+    { val: '8.4%', pct: 8.4, label: '完全空转专家', sub: '分到 0 个任务', color: 'var(--chart-4)' },
+    { val: '2.58×', pct: 65, label: '最忙 / 平均', sub: '冷热严重偏斜', color: 'var(--chart-1)' },
+  ];
+  wrap.innerHTML = items.map(it => {
+    const r = 24, C = 2 * Math.PI * r, dash = (it.pct / 100) * C;
+    return `
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-2.5 flex items-center gap-2.5">
+        <svg viewBox="0 0 60 60" class="w-12 h-12 shrink-0">
+          <circle cx="30" cy="30" r="${r}" fill="none" stroke="var(--border)" stroke-width="6" />
+          <circle cx="30" cy="30" r="${r}" fill="none" stroke="${it.color}" stroke-width="6"
+            stroke-dasharray="${dash.toFixed(1)} ${C.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 30 30)" />
+        </svg>
+        <div class="min-w-0">
+          <div class="font-mono font-bold text-sm text-[var(--foreground)]">${it.val}</div>
+          <div class="text-xs font-medium text-[var(--foreground)] truncate">${it.label}</div>
+          <div class="text-xs text-[var(--muted-foreground)] truncate">${it.sub}</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+// ==================== 4. VALIDATION TABS ====================
+function setValTab(tab) {
+  currentValTab = tab;
+  document.querySelectorAll('[data-vtab]').forEach(b => {
+    b.setAttribute('data-active', b.dataset.vtab === tab ? 'true' : 'false');
+  });
+  renderValChart();
+}
+
+function renderValChart() {
+  const hdr = document.getElementById('val-header');
+  const svg = document.getElementById('val-svg');
+  const ftr = document.getElementById('val-footer');
+  svg.innerHTML = '';
+  const W = 920, H = 350;
+
+  if (currentValTab === 'l00' || currentValTab === 'l09') {
+    const isL00 = currentValTab === 'l00';
+    hdr.innerHTML = `
+      <span class="font-semibold text-[var(--foreground)]">${isL00 ? '常规第 1 层实测：18 项全部达标（绿点紧贴黑圈！）' : '大半空白末层实测（62.6% 全零）：18 项同样全部达标！'}</span>
+      <div class="flex flex-wrap items-center gap-4 text-[var(--muted-foreground)]">
+        <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full inline-block border-2 border-[var(--foreground)]"></span>真实数据</span>
+        <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-full inline-block" style="background:var(--success)"></span>我们的高仿数据</span>
+        <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-sm inline-block" style="background:var(--error)"></span>普通随机数（失真）</span>
+      </div>
+    `;
+
+    const agRows = isL00 ? [
+      { name: '专家门控·改错', R: 28.6, G: 28.6, N: 30.7 },
+      { name: '专家输出·改错', R: 28.6, G: 28.5, N: 30.3 },
+      { name: '注意力展开·改错', R: 29.1, G: 28.8, N: 30.5 },
+      { name: '注意力前置·改错', R: 29.1, G: 28.9, N: 30.4 },
+      { name: '注意力展开·思考', R: 29.7, G: 29.9, N: 30.8 },
+      { name: '专家·放大输出', R: 30.0, G: 29.1, N: 30.1 },
+      { name: '注意力前置·思考', R: 30.4, G: 30.3, N: 30.7 },
+      { name: '专家入口·思考', R: 30.5, G: 30.5, N: 30.6 },
+    ] : [
+      { name: '专家·放大输出', R: 29.2, G: 29.1, N: 30.9 },
+      { name: '专家门控·改错', R: 29.3, G: 29.3, N: 30.6 },
+      { name: '注意力展开·改错(62%零)', R: 29.9, G: 29.9, N: 30.1 },
+      { name: '注意力前置·改错', R: 29.9, G: 29.8, N: 30.4 },
+      { name: '专家输出·改错', R: 30.0, G: 30.0, N: 30.1 },
+      { name: '注意力前置·思考', R: 30.3, G: 30.3, N: 30.3 },
+      { name: '注意力展开·思考', R: 30.3, G: 30.3, N: 30.3 },
+      { name: '专家入口·思考', R: 30.5, G: 30.5, N: 30.5 },
+    ];
+    const wRows = isL00 ? [
+      { name: '注意力前置·参数', R: 40.9, G: 40.8, N: 30.7 },
+      { name: '注意力展开·参数', R: 40.5, G: 41.3, N: 30.1 },
+      { name: '专家输出·参数', R: 69.8, G: 70.3, N: 30.3 },
+      { name: '专家门控·参数', R: 71.2, G: 72.7, N: 30.3 },
+    ] : [
+      { name: '注意力前置·参数', R: 39.6, G: 38.4, N: 30.3 },
+      { name: '注意力展开·参数', R: 39.9, G: 39.2, N: 30.1 },
+      { name: '专家输出·参数', R: 71.2, G: 73.1, N: 30.3 },
+      { name: '专家门控·参数', R: 71.6, G: 73.7, N: 30.3 },
+    ];
+
+    svg.appendChild(svgEl('text', { x: 16, y: 20, 'font-size': 13, 'font-weight': 700, fill: 'var(--foreground)' }, '思考数据 & 改错信号：压缩清晰度对比（dB）'));
+    const lp = { l: 162, r: 556, t: 36, b: 310 };
+    const sxL = v => lp.l + (v - 28.2) / (31.2 - 28.2) * (lp.r - lp.l);
+    [28.5, 29.0, 29.5, 30.0, 30.5, 31.0].forEach(v => {
+      const px = sxL(v);
+      svg.appendChild(svgEl('line', { x1: px, y1: lp.t, x2: px, y2: lp.b, stroke: 'var(--border)', 'stroke-dasharray': '3 3' }));
+      svg.appendChild(svgEl('text', { x: px, y: lp.b + 20, 'text-anchor': 'middle', 'font-size': 12, fill: 'var(--muted-foreground)', 'font-family': 'monospace' }, v.toFixed(1)));
+    });
+    const rhL = (lp.b - lp.t) / agRows.length;
+    agRows.forEach((d, i) => {
+      const cy = lp.t + i * rhL + rhL / 2;
+      svg.appendChild(svgEl('text', { x: lp.l - 10, y: cy + 4, 'text-anchor': 'end', 'font-size': 12, fill: 'var(--foreground)' }, d.name));
+      svg.appendChild(svgEl('line', { x1: sxL(d.R), y1: cy, x2: sxL(d.N), y2: cy, stroke: 'var(--error)', 'stroke-width': 2, 'stroke-dasharray': '3 2', 'stroke-opacity': '0.55' }));
+      svg.appendChild(svgEl('rect', { x: sxL(d.N) - 4.5, y: cy - 4.5, width: 9, height: 9, rx: 2, fill: 'var(--error)' }));
+      svg.appendChild(svgEl('circle', { cx: sxL(d.R), cy, r: 7, fill: 'none', stroke: 'var(--foreground)', 'stroke-width': 2.2 }));
+      svg.appendChild(svgEl('circle', { cx: sxL(d.G), cy, r: 4.5, fill: 'var(--success)' }));
+    });
+
+    svg.appendChild(svgEl('line', { x1: 580, y1: 12, x2: 580, y2: 334, stroke: 'var(--border)' }));
+    svg.appendChild(svgEl('text', { x: 598, y: 20, 'font-size': 13, 'font-weight': 700, fill: 'var(--foreground)' }, '记忆参数（权重）：格子特性复现（dB）'));
+    const rp = { l: 716, r: 904, t: 44, b: 226 };
+    const sxR = v => rp.l + (v - 25) / (78 - 25) * (rp.r - rp.l);
+    [30, 40, 55, 70].forEach(v => {
+      const px = sxR(v);
+      svg.appendChild(svgEl('line', { x1: px, y1: rp.t, x2: px, y2: rp.b, stroke: 'var(--border)', 'stroke-dasharray': '3 3' }));
+      svg.appendChild(svgEl('text', { x: px, y: rp.b + 18, 'text-anchor': 'middle', 'font-size': 12, fill: 'var(--muted-foreground)', 'font-family': 'monospace' }, String(v)));
+    });
+    const rhR = (rp.b - rp.t) / wRows.length;
+    wRows.forEach((d, i) => {
+      const cy = rp.t + i * rhR + rhR / 2;
+      svg.appendChild(svgEl('text', { x: rp.l - 8, y: cy + 4, 'text-anchor': 'end', 'font-size': 12, fill: 'var(--foreground)' }, d.name));
+      svg.appendChild(svgEl('line', { x1: sxR(d.N), y1: cy, x2: sxR(d.R), y2: cy, stroke: 'var(--error)', 'stroke-width': 2, 'stroke-dasharray': '3 2', 'stroke-opacity': '0.5' }));
+      svg.appendChild(svgEl('rect', { x: sxR(d.N) - 4.5, y: cy - 4.5, width: 9, height: 9, rx: 2, fill: 'var(--error)' }));
+      svg.appendChild(svgEl('circle', { cx: sxR(d.R), cy, r: 7, fill: 'none', stroke: 'var(--foreground)', 'stroke-width': 2.2 }));
+      svg.appendChild(svgEl('circle', { cx: sxR(d.G), cy, r: 4.5, fill: 'var(--success)' }));
+    });
+
+    svg.appendChild(svgEl('rect', { x: 598, y: 260, width: 310, height: 72, rx: 10, fill: 'var(--card)', stroke: 'var(--success)', 'stroke-opacity': '0.6' }));
+    svg.appendChild(svgEl('text', { x: 614, y: 284, 'font-size': 13, 'font-weight': 700, fill: 'var(--success)' }, '数据外形偏差：全部仅 0.3% – 2.0%'));
+    svg.appendChild(svgEl('text', { x: 614, y: 306, 'font-size': 12, fill: 'var(--muted-foreground)' }, isL00 ? '远低于 15% 合格线，精准度超标 7.5 倍以上' : '即便 62.6% 整行全零，依然 18/18 精准贴合'));
+    svg.appendChild(svgEl('text', { x: 614, y: 323, 'font-size': 12, fill: 'var(--muted-foreground)' }, '绿点落进黑圈圆心 = 真假难辨'));
+
+    ftr.innerHTML = isL00
+      ? '<strong>一眼看懂</strong>：红色普通随机数太“乐观”（把 28.6 dB 的硬骨头虚高成 30.7 dB），拿它做测试会误以为芯片没问题；我们的绿点稳稳贴住真值。'
+      : '<strong>一眼看懂</strong>：哪怕在超过一半全是空白行的最难末层，高仿数据依然把最难的两个部位误差压到了 <strong>0.01~0.02 dB</strong>。';
+  } else if (currentValTab === 'iter') {
+    hdr.innerHTML = '<span class="font-semibold text-[var(--foreground)]">三次迭代升级：怎么把合格率从 55.6% 推到 100%？</span><span class="text-[var(--muted-foreground)]">每一步改进都攻克了一个真实顽疾</span>';
+    const panels = [
+      { title: '验收合格率（越高越好）', x0: 20, max: 100, bars: [{ k: '第1版', v: 55.6, txt: '10/18', c: 'var(--warning)' }, { k: '第2版', v: 77.8, txt: '14/18', c: 'var(--chart-1)' }, { k: '终版', v: 100, txt: '36/36', c: 'var(--success)' }] },
+      { title: '放大输出外形误差（越低越好）', x0: 325, max: 0.72, bars: [{ k: '第1版', v: 0.649, txt: '64.9%', c: 'var(--error)' }, { k: '第2版校准', v: 0.003, txt: '0.3%(↓216×)', c: 'var(--success)' }, { k: '终版', v: 0.003, txt: '0.3%', c: 'var(--success)' }] },
+      { title: '专家参数清晰度误差（越低越好）', x0: 630, max: 44, bars: [{ k: '第1版', v: 39.86, txt: '差39.9', c: 'var(--error)' }, { k: '第2版', v: 26.84, txt: '差26.8', c: 'var(--warning)' }, { k: '终版去8格', v: 0.54, txt: '差0.54', c: 'var(--success)' }] },
+    ];
+    panels.forEach(p => {
+      svg.appendChild(svgEl('rect', { x: p.x0, y: 12, width: 274, height: 320, rx: 12, fill: 'var(--card)', stroke: 'var(--border)' }));
+      svg.appendChild(svgEl('text', { x: p.x0 + 137, y: 38, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: 'var(--foreground)' }, p.title));
+      p.bars.forEach((b, i) => {
+        const bx = p.x0 + 30 + i * 78;
+        const bh = Math.max(8, (b.v / p.max) * 210);
+        const by = 284 - bh;
+        svg.appendChild(svgEl('rect', { x: bx, y: by, width: 54, height: bh, rx: 6, fill: b.c, 'fill-opacity': '0.85' }));
+        svg.appendChild(svgEl('text', { x: bx + 27, y: by - 8, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, 'font-family': 'monospace', fill: 'var(--foreground)' }, b.txt));
+        svg.appendChild(svgEl('text', { x: bx + 27, y: 308, 'text-anchor': 'middle', 'font-size': 12, fill: 'var(--muted-foreground)' }, b.k));
+      });
+    });
+    ftr.innerHTML = '<strong>升级故事</strong>：第 2 版加入轮廓校准，一举解决“放大输出”失真（误差降 <strong>216 倍</strong>）；终版破解“第 8 格缺失”之谜，把最后 4 项专家参数也精准拿下。';
+  } else {
+    hdr.innerHTML = `
+      <span class="font-semibold text-[var(--foreground)]">拿没见过的第 5 张芯片做“盲考”：全网平均模板 vs 同楼层模板</span>
+      <div class="flex items-center gap-4 text-[var(--muted-foreground)]">
+        <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-sm inline-block" style="background:var(--warning)"></span>用全网平均模板</span>
+        <span class="flex items-center gap-1.5"><span class="w-3 h-3 rounded-sm inline-block" style="background:var(--success)"></span>用同楼层模板</span>
+      </div>
+    `;
+    const rows = [
+      { name: '专家入口·思考', all: 0.431, lr: 0.004, dsqnr: '清晰度差 0.01–0.05', tag: '暴降 108 倍 · 达标' },
+      { name: '专家·放大输出', all: 0.439, lr: 0.083, dsqnr: '清晰度差 0.23–0.27', tag: '暴降 5.3 倍 · 达标' },
+      { name: '注意力展开·思考', all: 0.028, lr: 0.006, dsqnr: '清晰度差 0.06–0.17', tag: '暴降 4.7 倍 · 达标' },
+      { name: '专家输出·改错', all: 0.350, lr: 0.180, dsqnr: '清晰度差 0.13–0.38', tag: '清晰度极准' },
+      { name: '注意力展开·改错', all: 0.251, lr: 0.208, dsqnr: '清晰度差 0.31–0.54', tag: '清晰度极准' },
+      { name: '专家门控·改错', all: 0.426, lr: 0.316, dsqnr: '清晰度差 0.08–0.33', tag: '清晰度极准' },
+    ];
+    const pad = { l: 138, r: 245, t: 26, b: 38 };
+    const sx = v => pad.l + (v / 0.50) * (W - pad.l - pad.r);
+    [0, 0.15, 0.30, 0.45].forEach(v => {
+      const px = sx(v);
+      const isTh = v === 0.15;
+      svg.appendChild(svgEl('line', { x1: px, y1: pad.t, x2: px, y2: H - pad.b, stroke: isTh ? 'var(--success)' : 'var(--border)', 'stroke-width': isTh ? 1.8 : 1, 'stroke-dasharray': isTh ? '5 3' : '3 3' }));
+      svg.appendChild(svgEl('text', { x: px, y: H - 14, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': isTh ? 700 : 400, fill: isTh ? 'var(--success)' : 'var(--muted-foreground)' }, isTh ? '15% 合格线' : (v * 100).toFixed(0) + '%'));
+    });
+    svg.appendChild(svgEl('text', { x: W - 122, y: 18, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: 'var(--foreground)' }, '盲考压缩清晰度表现'));
+
+    const rowH = (H - pad.t - pad.b) / rows.length;
+    rows.forEach((r, i) => {
+      const y0 = pad.t + i * rowH + 8;
+      svg.appendChild(svgEl('text', { x: pad.l - 10, y: y0 + 18, 'text-anchor': 'end', 'font-size': 12, 'font-weight': 600, fill: 'var(--foreground)' }, r.name));
+      svg.appendChild(svgEl('rect', { x: pad.l, y: y0, width: Math.max(4, sx(r.all) - pad.l), height: 12, rx: 4, fill: 'var(--warning)', 'fill-opacity': '0.75' }));
+      svg.appendChild(svgEl('text', { x: sx(r.all) + 6, y: y0 + 10, 'font-size': 12, 'font-family': 'monospace', fill: 'var(--muted-foreground)' }, (r.all * 100).toFixed(1) + '%'));
+
+      const isPass = r.lr <= 0.15;
+      svg.appendChild(svgEl('rect', { x: pad.l, y: y0 + 15, width: Math.max(4, sx(r.lr) - pad.l), height: 12, rx: 4, fill: isPass ? 'var(--success)' : 'var(--chart-1)', 'fill-opacity': '0.9' }));
+      svg.appendChild(svgEl('text', { x: sx(r.lr) + 6, y: y0 + 25, 'font-size': 12, 'font-weight': 700, 'font-family': 'monospace', fill: isPass ? 'var(--success)' : 'var(--chart-1)' }, (r.lr * 100).toFixed(1) + '%'));
+
+      svg.appendChild(svgEl('text', { x: W - 122, y: y0 + 13, 'text-anchor': 'middle', 'font-size': 12, fill: 'var(--foreground)' }, r.dsqnr));
+      svg.appendChild(svgEl('text', { x: W - 122, y: y0 + 28, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 600, fill: isPass ? 'var(--success)' : 'var(--chart-1)' }, r.tag));
+    });
+    ftr.innerHTML = '<strong>重要发现</strong>：模型不同“楼层”数据大小差很远（约 43%），但<strong>同一楼层的 8 张芯片高度一致</strong>（思考数据全线达标）；改错信号只是不同芯片拿到的题目难度略有波动，压缩清晰度同样极其准确（误差 ≤ 0.54 dB）。';
+  }
+}
+
+function copyCmd(btn) {
+  const txt = btn.getAttribute('data-cmd');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => {
+      const old = btn.textContent;
+      btn.textContent = '已复制';
+      setTimeout(() => { btn.textContent = old; }, 1400);
+    });
+  }
+}
+
+renderRiskRadar();
+renderDumbbell();
+renderLossCurve();
+renderDriftChart();
+renderMoeGauges();
+renderValChart();
+</script>
+</body>
+</html>

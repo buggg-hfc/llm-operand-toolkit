@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-operand-toolkit"
+version = "2.0.0"
+description = "General-purpose LLM BF16/MXFP8 operand distribution characterization, cross-model comparison (DeepSeek/Qwen), and configurable synthetic data generator"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "torch>=2.1.0",
+    "numpy>=1.24.0",
+]
+
+[project.optional-dependencies]
+yaml = ["PyYAML>=6.0"]
+dev = [
+    "pytest>=7.0",
+    "ruff>=0.4",
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+llm-analyze = "llm_operand_toolkit.analyzer:main"
+llm-gen = "llm_operand_toolkit.generator:main"
+llm-compare = "llm_operand_toolkit.comparator:main"
+llm-validate = "llm_operand_toolkit.validator:main"
+llm-report = "llm_operand_toolkit.report_builder:main"
+
+[tool.setuptools.packages.find]
+include = ["llm_operand_toolkit*"]
+
+[tool.ruff]
+line-length = 128
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501", "E741"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

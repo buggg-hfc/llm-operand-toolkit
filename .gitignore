@@ -1,0 +1,30 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Large dump data & generated outputs
+data/
+output/
+analysis_out/
+*.pt
+*.pth
+*.npy
+*.npz
+*.tar
+*.zst
+*.part*
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
