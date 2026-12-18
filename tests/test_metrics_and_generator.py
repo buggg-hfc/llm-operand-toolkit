@@ -134,3 +134,61 @@ def test_profile_roundtrip_and_random_override(tmp_path: Path) -> None:
     out = gen.generate(key="random", key_filter="mlp.down_proj", outlier_mode="col", outlier_count=2, outlier_mult=20.0, dtype="bfloat16")
     assert out["shape"] == [128, 64]
     assert out["tensor"].dtype == torch.bfloat16
+
+
+def test_normalize_device_and_1d_bias_and_causal_scores(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    import math
+
+    from llm_operand_toolkit.analyzer import analyze_single_tensor
+    from llm_operand_toolkit.generator import OperandGenerator
+    from llm_operand_toolkit.metrics import normalize_device
+
+    assert normalize_device("cuda") == "cuda:0"
+    assert normalize_device("cuda:3") == "cuda:3"
+    assert normalize_device("cpu") == "cpu"
+
+    # 1D bias tensor (M_f == 1) must not collapse X_c to 0 or blow up b_c_norm
+    bias = torch.randn((256,)) * 0.05 + 0.1
+    b_prof = analyze_single_tensor(
+        bias,
+        identity={"precision": "fp32", "step": 0, "layer": 0, "rank": 0, "module": "self_attn.k_proj", "operand": "bias", "consumer_role": "forward"},
+    )
+    assert b_prof["canonical_shape"] == [256]
+    assert max(abs(v) for v in b_prof["generative_model"]["chan_norm_bias_quantiles"]) < 1e-6
+    assert abs(b_prof["generative_model"]["z_stats"]["std"] - 1.0) < 0.25
+
+    db_path = tmp_path / "bias_profiles.json"
+    db_path.write_text(
+        json.dumps({"model_name": "QwenDemo", "detected_scale_rule": "ocp_floor", "aggregated_profiles": {"fp32|step_0000|layer_all|self_attn.k_proj|bias|forward": b_prof}}),
+        encoding="utf-8",
+    )
+    gen = OperandGenerator(str(db_path))
+    syn_b = gen.generate(key="self_attn.k_proj", dtype="float32", seed=9)["tensor"]
+    assert list(syn_b.shape) == [256]
+    assert bool(torch.isfinite(syn_b).all())
+
+    # Causal attention Scores with -inf and -finfo.max must produce strictly finite JSON-safe profiles
+    scores = torch.randn((4, 64, 64))
+    tri = torch.triu(torch.ones((64, 64), dtype=torch.bool), diagonal=1)
+    scores[:, tri] = float("-inf")
+    s_prof = analyze_single_tensor(
+        scores,
+        identity={"precision": "fp32", "step": 0, "layer": 0, "rank": 0, "module": "self_attn", "operand": "attn_scores", "consumer_role": "forward"},
+    )
+    assert math.isfinite(s_prof["global"]["rms"])
+    assert math.isfinite(s_prof["bf16_metrics"]["sqnr_db"])
+    assert math.isfinite(s_prof["mxfp8_axis_neg1"]["sqnr_db"])
+    assert s_prof["global"]["nonfinite_ratio"] > 0.4
+    json.dumps(s_prof, allow_nan=False)
+
+    scores_fmin = torch.randn((4, 64, 64))
+    scores_fmin[:, tri] = torch.finfo(torch.float32).min
+    sf_prof = analyze_single_tensor(
+        scores_fmin,
+        identity={"precision": "fp32", "step": 0, "layer": 0, "rank": 0, "module": "self_attn", "operand": "attn_scores", "consumer_role": "forward"},
+    )
+    assert math.isfinite(sf_prof["global"]["rms"])
+    assert math.isfinite(sf_prof["bf16_metrics"]["sqnr_db"])
+    assert math.isfinite(sf_prof["mxfp8_axis_neg1"]["sqnr_db"])
+    json.dumps(sf_prof, allow_nan=False)

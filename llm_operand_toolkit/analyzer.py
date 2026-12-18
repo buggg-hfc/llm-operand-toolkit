@@ -30,26 +30,42 @@ from .metrics import (
     eval_bf16_metrics,
     eval_mxfp8_axis_metrics,
     fast_quantiles,
+    normalize_device,
+    safe_rms,
 )
 
 
 def _moments(x: torch.Tensor) -> Tuple[float, float, float, float]:
-    """Return ``(mean, std, skewness, excess_kurtosis)`` safely on an FP32 tensor."""
+    """Return ``(mean, std, skewness, excess_kurtosis)`` safely without FP32 overflow/underflow."""
     flat = x.reshape(-1).float()
     flat = flat[torch.isfinite(flat)]
     if flat.numel() == 0:
         return 0.0, 0.0, 0.0, 0.0
-    mean = flat.mean()
-    diff = flat - mean
-    var = diff.pow(2).mean()
-    std = var.sqrt()
-    s = float(std.item())
-    if s < 1e-12:
-        return float(mean.item()), s, 0.0, 0.0
-    z = diff / std
-    skew = float(z.pow(3).mean().item())
-    kurt = float(z.pow(4).mean().item()) - 3.0
-    return float(mean.item()), s, skew, kurt
+    scale = float(flat.abs().max().item())
+    if not math.isfinite(scale) or scale == 0.0:
+        return 0.0, 0.0, 0.0, 0.0
+    fn = flat / scale
+    mean_n = fn.mean()
+    diff_n = fn - mean_n
+    var_n = diff_n.pow(2).mean()
+    std_n = var_n.sqrt()
+    sn = float(std_n.item())
+    mean_val = float(mean_n.item()) * scale
+    std_val = sn * scale
+    if sn < 1e-12 or std_val < 1e-38:
+        return mean_val, std_val, 0.0, 0.0
+    z = diff_n / std_n
+    zm = float(z.abs().max().item())
+    if not math.isfinite(zm) or zm == 0.0:
+        return mean_val, std_val, 0.0, 0.0
+    zn = z / zm
+    skew = float(zn.pow(3).mean().item()) * (zm ** 3)
+    kurt = float(zn.pow(4).mean().item()) * (zm ** 4) - 3.0
+    if not math.isfinite(skew):
+        skew = 0.0
+    if not math.isfinite(kurt):
+        kurt = 0.0
+    return mean_val, std_val, skew, kurt
 
 
 def _two_level_log_scale(log_s: torch.Tensor, block_size: int = 32) -> Dict[str, Any]:
@@ -86,6 +102,11 @@ def factorize_tensor(x_active: torch.Tensor, eps: float = 1e-12) -> Dict[str, An
     else:
         X = x_f.reshape(-1, x_f.shape[-2], x_f.shape[-1])
 
+    nonfinite_mask = ~torch.isfinite(X)
+    nonfinite_ratio = float(nonfinite_mask.float().mean().item())
+    if nonfinite_ratio > 0.0:
+        X = torch.where(nonfinite_mask, torch.zeros_like(X), X)
+
     E, M, C = X.shape
 
     col_is_zero = X.abs().amax(dim=-2) == 0
@@ -107,17 +128,24 @@ def factorize_tensor(x_active: torch.Tensor, eps: float = 1e-12) -> Dict[str, An
         X_fit = X
 
     E_f, M_f, _ = X_fit.shape
-    b_c = X_fit.mean(dim=-2, keepdim=True)
-    X_c = X_fit - b_c
-    s_c = X_c.pow(2).mean(dim=-2, keepdim=True).sqrt().clamp_min(eps)
-    b_c_norm = b_c / s_c
-    Y = X_c / s_c
-    s_r = Y.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(eps)
+    if M_f > 1:
+        b_c = X_fit.mean(dim=-2, keepdim=True)
+        X_c = X_fit - b_c
+        s_c = safe_rms(X_c, dim=-2, keepdim=True).clamp_min(eps)
+        b_c_norm = b_c / s_c
+        Y = X_c / s_c
+    else:
+        # 1D tensors (e.g. bias/dbias) or single-active-row slices have no intra-column variance
+        b_c = torch.zeros_like(X_fit)
+        s_c = torch.ones_like(X_fit)
+        b_c_norm = torch.zeros_like(X_fit)
+        Y = X_fit
+    s_r = safe_rms(Y, dim=-1, keepdim=True).clamp_min(eps)
     Z = Y / s_r
 
     chan_absmax = X_fit.abs().amax(dim=-2).reshape(-1)
-    chan_rms = X_fit.pow(2).mean(dim=-2).sqrt().reshape(-1)
-    row_rms = X_fit.pow(2).mean(dim=-1).sqrt().reshape(-1)
+    chan_rms = safe_rms(X_fit, dim=-2).reshape(-1)
+    row_rms = safe_rms(X_fit, dim=-1).reshape(-1)
 
     chan_absmax_med = float(chan_absmax.median().item()) + eps
     chan_rms_med = float(chan_rms.median().item()) + eps
@@ -130,7 +158,7 @@ def factorize_tensor(x_active: torch.Tensor, eps: float = 1e-12) -> Dict[str, An
 
     z_mean, z_std, z_skew, z_kurt = _moments(Z)
     g_mean, g_std, g_skew, g_kurt = _moments(X)
-    g_rms = float(X.pow(2).mean().sqrt().item())
+    g_rms = float(safe_rms(X).item())
     g_min = float(X.min().item())
     g_max = float(X.max().item())
     g_absmax = max(abs(g_min), abs(g_max))
@@ -155,7 +183,7 @@ def factorize_tensor(x_active: torch.Tensor, eps: float = 1e-12) -> Dict[str, An
     else:
         exp_hist, exp_span = {}, [0, 0]
 
-    expert_rms = X.pow(2).mean(dim=(-2, -1)).sqrt()
+    expert_rms = safe_rms(X, dim=(-2, -1))
     expert_rms_ratio = float((expert_rms.max() / expert_rms.min().clamp_min(eps)).item()) if E > 1 else 1.0
 
     canon_shape = [int(E), int(M), int(C)] if orig_ndim == 3 else ([int(C)] if orig_ndim == 1 else [int(M), int(C)])
@@ -171,6 +199,7 @@ def factorize_tensor(x_active: torch.Tensor, eps: float = 1e-12) -> Dict[str, An
             "absmax": round(g_absmax, 8),
             "skewness": round(g_skew, 4),
             "excess_kurtosis": round(g_kurt, 4),
+            "nonfinite_ratio": round(nonfinite_ratio, 6),
             "exact_zero_ratio": round(zero_ratio, 6),
             "near_zero_ratio": round(near_zero_ratio, 6),
             "zero_col_ratio": round(zero_col_ratio, 6),
@@ -226,18 +255,20 @@ def detect_fp8_grid_init(
 ) -> Dict[str, Any]:
     """Detect whether a BF16/FP32 tensor sits on (or slightly perturbed from) a global power-of-2 FP8 grid."""
     sqnr = float(mxfp8_neg1.get("sqnr_db", 0.0))
-    if sqnr < 36.0 or x_active.numel() == 0:
+    if not math.isfinite(sqnr) or sqnr < 36.0 or x_active.numel() == 0:
         return {
             "enabled": False,
-            "grid_sqnr_db": round(sqnr, 4),
+            "grid_sqnr_db": round(sqnr, 4) if math.isfinite(sqnr) else 0.0,
             "moved_ratio": 1.0,
             "moved_rms": 0.0,
             "no_clip_mantissa": False,
         }
 
     x_f = x_active.float()
+    if not bool(torch.isfinite(x_f).all()):
+        x_f = torch.where(torch.isfinite(x_f), x_f, torch.zeros_like(x_f))
     absmax = float(x_f.abs().max().item())
-    if absmax <= 0.0:
+    if not math.isfinite(absmax) or absmax <= 0.0:
         return {
             "enabled": False,
             "grid_sqnr_db": round(sqnr, 4),
@@ -259,7 +290,7 @@ def detect_fp8_grid_init(
     err = x_f - x_snap
     moved = err.abs() > 1e-12
     moved_ratio = float(moved.float().mean().item())
-    moved_rms = float(err[moved].pow(2).mean().sqrt().item()) if bool(moved.any()) else 0.0
+    moved_rms = float(safe_rms(err[moved]).item()) if bool(moved.any()) else 0.0
     return {
         "enabled": True,
         "fp8_dtype": fp8_dtype_name,
@@ -466,6 +497,7 @@ def _process_shard(
     device_str: str,
     multi_rank: bool,
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]:
+    device_str = normalize_device(device_str)
     if device_str.startswith("cuda"):
         torch.cuda.set_device(device_str)
     adapter = detect_adapter(**adapter_cfg)
@@ -532,7 +564,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         choices=["auto", "ocp_floor", "ceil"],
         help="MXFP8 simulation E8M0 rule ('auto' detects from raw MXFP8 bytes or defaults to ocp_floor)",
     )
-    ap.add_argument("--device", default="cpu", help="cpu or cuda")
+    ap.add_argument("--device", default="cpu", help="cpu, cuda, or cuda:<idx>")
     ap.add_argument("--num-gpus", type=int, default=1, help="Number of CUDA GPUs for parallel sharding")
     args = ap.parse_args(argv)
 
@@ -571,7 +603,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     multi_rank = isinstance(adapter, DeepSeekV41Adapter) and len(args.ranks) > 1
     per_layer_profiles: Dict[str, Dict[str, Any]] = {}
 
-    use_multi_gpu = args.device.startswith("cuda") and args.num_gpus > 1 and torch.cuda.is_available() and len(units) > 1
+    device_str = normalize_device(args.device)
+    use_multi_gpu = device_str.startswith("cuda") and args.num_gpus > 1 and torch.cuda.is_available() and len(units) > 1
     if use_multi_gpu:
         n_gpu = min(args.num_gpus, torch.cuda.device_count(), len(units))
         print(f"[analyze] Launching {n_gpu} GPU workers (cuda:0..cuda:{n_gpu - 1})")
@@ -591,7 +624,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 for k, v in loc_votes.items():
                     detected_votes[k] += v
     else:
-        loc_prof, loc_votes = _process_shard(0, adapter_cfg, units, sim_scale_rule, args.device, multi_rank)
+        loc_prof, loc_votes = _process_shard(0, adapter_cfg, units, sim_scale_rule, device_str, multi_rank)
         per_layer_profiles.update(loc_prof)
         for k, v in loc_votes.items():
             detected_votes[k] += v

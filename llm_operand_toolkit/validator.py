@@ -23,7 +23,9 @@ from .metrics import (
     eval_bf16_metrics,
     eval_mxfp8_axis_metrics,
     expand_ascend_e8m0_scale,
+    normalize_device,
     pack_ascend_mxfp8,
+    safe_rms,
     wasserstein_1d,
 )
 
@@ -115,10 +117,11 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--use-aggregated", action="store_true", help="Generate from layer_all aggregated profile")
     ap.add_argument("--use-layer-rank-all", action="store_true", help="Generate from layer_XX|rank_all pooled profile")
     ap.add_argument("--no-preserve-fp8-grid", action="store_true", help="Validate continuous BF16 weight generation")
-    ap.add_argument("--device", default="cpu", help="cpu or cuda")
+    ap.add_argument("--device", default="cpu", help="cpu, cuda, or cuda:<idx>")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="./output/validation_report.md")
     args = ap.parse_args(argv)
+    device = normalize_device(args.device)
 
     gen = OperandGenerator(args.profiles)
     keys = [k for k in sorted(gen.per_layer.keys()) if args.filter in k]
@@ -155,7 +158,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         prof = gen.per_layer[k]
         ident = prof["identity"]
         scale_rule = prof.get("sim_scale_rule", gen.default_scale_rule)
-        real_x, real_ends = _load_real_tensor_for_profile(prof, args.device, read_operands, restore)
+        real_x, real_ends = _load_real_tensor_for_profile(prof, device, read_operands, restore)
 
         gen_key = k
         if args.use_layer_rank_all:
@@ -180,17 +183,17 @@ def main(argv: Optional[List[str]] = None) -> None:
             shape=tuple(real_x.shape),
             dtype=syn_dt,
             seed=args.seed,
-            device=args.device,
+            device=device,
             mode="realistic",
             preserve_fp8_grid=False if args.no_preserve_fp8_grid else None,
             with_moe_groups=False,
         )
         syn_x = bundle["tensor"].float()
 
-        g0 = torch.Generator(device=args.device).manual_seed(args.seed + 7)
-        gauss_x = torch.randn(real_x.shape, generator=g0, device=args.device) * real_x.std() + real_x.mean()
+        g0 = torch.Generator(device=device).manual_seed(args.seed + 7)
+        gauss_x = torch.randn(real_x.shape, generator=g0, device=device) * real_x.std() + real_x.mean()
 
-        real_rms = float(real_x.pow(2).mean().sqrt().item()) + 1e-12
+        real_rms = float(safe_rms(real_x).item()) + 1e-12
         w1_norm = wasserstein_1d(real_x, syn_x) / real_rms
 
         if real_x.ndim >= 2:
@@ -241,7 +244,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             f"ΔSQNR2={d_sqnr2:.2f}dB (R={m_r2['sqnr_db']:.1f} G={m_s2['sqnr_db']:.1f} N={m_g2['sqnr_db']:.1f}) -> {status}"
         )
         del real_x, syn_x, gauss_x
-        if args.device.startswith("cuda"):
+        if device.startswith("cuda"):
             torch.cuda.empty_cache()
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

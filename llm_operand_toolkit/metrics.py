@@ -135,6 +135,62 @@ def align_marginal_quantiles(
     return f_lo + t * (f_hi - f_lo)
 
 
+def normalize_device(device: str | torch.device) -> str:
+    """Normalize bare ``'cuda'`` to ``'cuda:0'`` so ``torch.cuda.set_device`` and ``torch.Generator`` always succeed."""
+    s = str(device)
+    return "cuda:0" if s == "cuda" else s
+
+
+def safe_rms(
+    x: torch.Tensor,
+    dim: Optional[int | Tuple[int, ...]] = None,
+    keepdim: bool = False,
+) -> torch.Tensor:
+    """Overflow/underflow-safe RMS via max-abs normalization (handles 1e-35..3.4e38 without FP32 squaring overflow)."""
+    xf = x.float()
+    if xf.numel() == 0:
+        return torch.zeros((), dtype=torch.float32, device=xf.device)
+    if dim is None:
+        s = xf.abs().max()
+        sv = float(s.item())
+        if not math.isfinite(sv) or sv == 0.0:
+            return torch.zeros((), dtype=torch.float32, device=xf.device)
+        return (xf / s).pow(2).mean().sqrt() * s
+    s = xf.abs().amax(dim=dim, keepdim=True)
+    valid = (s > 0) & torch.isfinite(s)
+    safe_s = torch.where(valid, s, torch.ones_like(s))
+    scaled = torch.where(valid, xf / safe_s, torch.zeros_like(xf))
+    rms = scaled.pow(2).mean(dim=dim, keepdim=True).sqrt() * torch.where(valid, s, torch.zeros_like(s))
+    if not keepdim:
+        if isinstance(dim, int):
+            rms = rms.squeeze(dim)
+        else:
+            for d in sorted((d % xf.ndim for d in dim), reverse=True):
+                rms = rms.squeeze(d)
+    return rms
+
+
+def safe_sqnr_metrics(ref: torch.Tensor, approx: torch.Tensor) -> Tuple[float, float, float]:
+    """Compute ``(sqnr_db, rel_l2, cos_sim)`` via max-abs normalization to prevent FP32 overflow/underflow."""
+    rf = ref.float()
+    af = approx.float()
+    if rf.numel() == 0:
+        return 0.0, 0.0, 1.0
+    scale = max(float(rf.abs().max().item()), float(af.abs().max().item()))
+    if not math.isfinite(scale) or scale == 0.0:
+        return 0.0, 0.0, 1.0
+    rn = rf / scale
+    an = af / scale
+    diff_n = rn - an
+    sig_pow = float(rn.pow(2).sum().item())
+    err_pow = float(diff_n.pow(2).sum().item())
+    sqnr_db = 10.0 * math.log10((sig_pow + 1e-30) / (err_pow + 1e-30))
+    rel_l2 = math.sqrt(err_pow / (sig_pow + 1e-30))
+    denom = math.sqrt(sig_pow) * math.sqrt(float(an.pow(2).sum().item())) + 1e-30
+    cos_sim = float((rn * an).sum().item()) / denom
+    return sqnr_db, rel_l2, cos_sim
+
+
 def eval_bf16_metrics(x: torch.Tensor) -> Dict[str, Any]:
     """Evaluate BF16 precision & boundary metrics (FP32 -> BF16 round-trip + subnormal/underflow/overflow)."""
     xf = x.float()
@@ -171,12 +227,7 @@ def eval_bf16_metrics(x: torch.Tensor) -> Dict[str, Any]:
         }
 
     diff = xv - bv
-    sig_pow = float(xv.pow(2).sum().item())
-    err_pow = float(diff.pow(2).sum().item())
-    sqnr_db = 10.0 * math.log10((sig_pow + 1e-30) / (err_pow + 1e-30))
-    rel_l2 = math.sqrt(err_pow / (sig_pow + 1e-30))
-    denom = float(xv.norm().item()) * float(bv.norm().item()) + 1e-30
-    cos_sim = float((xv * bv).sum().item()) / denom
+    sqnr_db, rel_l2, cos_sim = safe_sqnr_metrics(xv, bv)
     max_abs_err = float(diff.abs().max().item())
 
     nz_mask = xv != 0
@@ -205,7 +256,7 @@ def compute_e8m0_codes(
 ) -> torch.Tensor:
     """Compute uint8 E8M0 shared exponent codes (0..254; 0 for all-zero blocks)."""
     spec = FP8_SPECS[fp8_dtype_name]
-    nonzero = block_absmax > 0
+    nonzero = (block_absmax > 0) & torch.isfinite(block_absmax)
     safe_max = torch.where(nonzero, block_absmax.float(), torch.ones_like(block_absmax, dtype=torch.float32))
     if scale_rule == "ocp_floor":
         shared_exp = torch.floor(torch.log2(safe_max)) - spec["max_exp"]
@@ -274,6 +325,8 @@ def pack_ascend_mxfp8(
 ) -> Dict[str, Any]:
     """Quantize float tensor into Ascend-compatible MXFP8 (payload_uint8, scale_e8m0_uint8, dequantized_fp32)."""
     x_f = x.float().contiguous()
+    if not bool(torch.isfinite(x_f).all()):
+        x_f = torch.where(torch.isfinite(x_f), x_f, torch.zeros_like(x_f))
     shape = tuple(x_f.shape)
     ndim = len(shape)
     axis %= ndim
@@ -395,6 +448,8 @@ def eval_mxfp8_axis_metrics(
 ) -> Dict[str, Any]:
     """Compute block-32 Crest Factor, intra-block DR, E8M0 distribution, SQNR, Cosine, Zero-Flush, Subnormal, Clipping."""
     x_f = x.float()
+    if not bool(torch.isfinite(x_f).all()):
+        x_f = torch.where(torch.isfinite(x_f), x_f, torch.zeros_like(x_f))
     if x_f.ndim == 1:
         axis = 0
     spec = FP8_SPECS[fp8_dtype_name]
@@ -436,12 +491,7 @@ def eval_mxfp8_axis_metrics(
             "headroom_near_pow2_edge_rate": 0.0,
         }
 
-    sig_pow = float(xa.pow(2).sum().item())
-    err_pow = float((xa - da).pow(2).sum().item())
-    sqnr_db = 10.0 * math.log10((sig_pow + 1e-30) / (err_pow + 1e-30))
-    rel_l2 = math.sqrt(err_pow / (sig_pow + 1e-30))
-    denom = float(xa.norm().item()) * float(da.norm().item()) + 1e-30
-    cos_sim = float((xa * da).sum().item()) / denom
+    sqnr_db, rel_l2, cos_sim = safe_sqnr_metrics(xa, da)
 
     nz_mask = xa != 0
     nz_cnt = int(nz_mask.sum().item())
@@ -459,7 +509,7 @@ def eval_mxfp8_axis_metrics(
     def _collect_blocks(tensor_blk: torch.Tensor, valid_len: Optional[int] = None) -> None:
         ab = tensor_blk.abs() if valid_len is None else tensor_blk[:, :valid_len].abs()
         bmax = ab.amax(dim=-1)
-        valid = bmax > 0
+        valid = (bmax > 0) & torch.isfinite(bmax)
         if not bool(valid.any()):
             return
         ab_v = ab[valid]
@@ -468,10 +518,10 @@ def eval_mxfp8_axis_metrics(
         log2_max = torch.log2(bmax_v)
         headroom_vals.append(log2_max - torch.floor(log2_max))
         if valid_len is None or valid_len >= 8:
-            brms_v = ab_v.pow(2).mean(dim=-1).sqrt().clamp_min(1e-12)
-            crest_vals.append(bmax_v / brms_v)
-            bmed_v = ab_v.median(dim=-1).values.clamp_min(1e-12)
-            dr_vals.append(torch.log2((bmax_v / bmed_v).clamp_min(1.0)))
+            norm_rms = (ab_v / bmax_v.unsqueeze(-1)).pow(2).mean(dim=-1).sqrt().clamp_min(1e-12)
+            crest_vals.append(1.0 / norm_rms)
+            bmed_v = ab_v.median(dim=-1).values
+            dr_vals.append(-torch.log2((bmed_v / bmax_v).clamp_min(1e-12)))
 
     ax = axis % xa.ndim
     if group_ends is not None:

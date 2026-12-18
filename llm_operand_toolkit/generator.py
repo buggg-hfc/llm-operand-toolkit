@@ -35,7 +35,9 @@ from .metrics import (
     align_marginal_quantiles,
     eval_bf16_metrics,
     eval_mxfp8_axis_metrics,
+    normalize_device,
     pack_ascend_mxfp8,
+    safe_rms,
     sample_empirical_cdf,
 )
 from .presets import BASE_DISTRIBUTIONS, PRESETS, get_preset, list_presets
@@ -685,6 +687,7 @@ class OperandGenerator:
         label: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Generate a custom parametric tensor with directional features and controllable outlier injection."""
+        device = normalize_device(device)
         gen = torch.Generator(device=device)
         gen.manual_seed(seed)
 
@@ -772,6 +775,7 @@ class OperandGenerator:
         num_groups: int = 4,
     ) -> Dict[str, Any]:
         """Generate standalone BF16 or MXFP8 boundary stress tensors without requiring ``profiles.json``."""
+        device = normalize_device(device)
         gen = torch.Generator(device=device)
         gen.manual_seed(seed)
         out = torch.randn(shape, generator=gen, device=device, dtype=torch.float32)
@@ -860,6 +864,7 @@ class OperandGenerator:
         outlier_sign: str = "both",
     ) -> Dict[str, Any]:
         """Generate a profile-driven synthetic tensor (DeepSeek / Qwen / any profiled model) with optional overrides."""
+        device = normalize_device(device)
         resolved_key, prof = self.get_profile(key, seed=seed, key_filter=key_filter)
         gm = prof["generative_model"]
         target_shape = tuple(shape) if shape is not None else tuple(prof["canonical_shape"])
@@ -1189,6 +1194,7 @@ class OperandGenerator:
     ) -> Dict[str, Any]:
         """Generate paired ``(A[M,K], B[K,N])`` causing catastrophic cancellation inside 32-element dot blocks."""
         assert K % 2 == 0, f"K must be even, got {K}"
+        device = normalize_device(device)
         gen = torch.Generator(device=device)
         gen.manual_seed(seed)
         half = K // 2
@@ -1264,7 +1270,7 @@ def run_batch_config(config_path: str, default_profiles: Optional[str] = None, o
         if "tensor" in bundle:
             t = bundle["tensor"].float()
             entry["shape"] = bundle["shape"]
-            entry["rms"] = round(float(t.pow(2).mean().sqrt().item()), 8)
+            entry["rms"] = round(float(safe_rms(t).item()), 8)
             entry["absmax"] = round(float(t.abs().max().item()), 8)
             entry["zero_ratio"] = round(float((t == 0).float().mean().item()), 6)
             entry["bf16_sqnr_db"] = eval_bf16_metrics(t)["sqnr_db"]
@@ -1465,7 +1471,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         bf = eval_bf16_metrics(t)
         print(
             f"[gen_data] key={bundle['key']} mode={bundle['mode']} shape={bundle['shape']} dtype={bundle['dtype']} "
-            f"rms={t.pow(2).mean().sqrt().item():.4e} absmax={t.abs().max().item():.4e} "
+            f"rms={safe_rms(t).item():.4e} absmax={t.abs().max().item():.4e} "
             f"bf16_sqnr={bf['sqnr_db']:.1f}dB group_ends={bundle['group_ends']}"
         )
         if "mxfp8" in bundle:
