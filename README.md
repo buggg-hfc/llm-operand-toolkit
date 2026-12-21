@@ -20,7 +20,7 @@
    - **真实模型画像模式（`--key` / `--key random`）**：基于 DeepSeek / Qwen 的 `profiles.json` 随机生成，支持在真实分布上叠加尺度缩放、方向特征和自定义离群值；
    - **纯参数化分布模式（`--dist`）**：支持 10 种基础分布（`normal`, `uniform`, `laplace`, `student_t`, `lognormal`, `skew_normal`, `bimodal`, `exponential`, `sparse_normal`, `constant`）；
    - **按行/列/块方向结构与离群值注入**：自由组合列离群（`col_scale_mode`）、行爆发（`row_scale_mode` / `first_row_burst`）、连续/随机全零行（`zero_row_ratio`）、块内高 Crest（`block_crest_*`）以及逐元素/整行/整列/块首/块内随机 `outlier` 注入；
-   - **16 种内置预置模式（`--preset`）**：开箱覆盖 DeepSeek 特征、Qwen 特征、典型通道/Token 离群、**BF16 边界（`bf16_edge`）**、**MXFP8 边界**、**MoE 非对齐分组** 与 **MatMul 大数抵消（`cancel_pair`）**；
+   - **18 种内置预置模式（`--preset`）**：开箱覆盖 DeepSeek 实测特征、Qwen2.5-3B 实测特征（含 `qwen_attn_probs` / `qwen_massive_gate_act`）、典型通道/Token 离群、**BF16 边界（`bf16_edge`）**、**MXFP8 边界**、**MoE 非对齐分组** 与 **MatMul 大数抵消（`cancel_pair`）**；
    - **JSON / YAML 批量配置生成（`--config`）**：一条命令批量生成完整测试套件，支持导出 `.pt` 或 `.npy` 并自动产出 `suite_manifest.json`。
 
 ---
@@ -35,7 +35,7 @@ llm_operand_toolkit/
 │   ├── adapters.py             # 多格式 dump 加载器（dsv41 / ctlab_manifest / generic）
 │   ├── analyzer.py             # 多 GPU 并行特征分析引擎
 │   ├── comparator.py           # 跨模型特征对比引擎（JSON + MD + 交互式 HTML）
-│   ├── presets.py              # 16 种内置预置模式与 10 种基础分布定义
+│   ├── presets.py              # 18 种实测校准预置模式与 10 种基础分布定义
 │   ├── generator.py            # 可配置/多模式/批量数据生成引擎
 │   ├── validator.py            # Real vs Synthetic vs Gaussian 闭环验收（兼容 dsv41 与 ctlab）
 │   └── report_builder.py       # 单模型正式 Markdown 数值分析报告生成
@@ -54,7 +54,8 @@ llm_operand_toolkit/
 │   └── test_metrics_and_generator.py  # PyTorch 全功能单测
 ├── docs/
 │   ├── DeepSeek_V4.1_Numerical_Modeling_Report.md
-│   └── DeepSeek_V4.1_Visual_Report.html
+│   ├── DeepSeek_V4.1_Visual_Report.html
+│   └── DeepSeek_vs_Qwen_Comparison_Summary.md
 ├── pyproject.toml
 ├── requirements.txt
 └── README.md
@@ -108,7 +109,7 @@ python3 scripts/compare_models.py \
 ### 4. 生成自定义分布 / 方向特征 / Outlier / 预置模式数据
 
 ```bash
-# 查看全部 16 种内置预置模式
+# 查看全部 18 种内置预置模式
 python3 scripts/gen_data.py --list-presets
 
 # 1) 基于 DeepSeek 真实分布随机抽样 + 叠加自定义列离群值（输出 BF16）

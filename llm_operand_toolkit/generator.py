@@ -7,7 +7,7 @@ Engines:
   2. ``parametric``: Standalone distribution engine supporting 10 base distributions, directional
      row/column/block-32 structural modulation, contiguous/scattered zero masks, and fine-grained
      outlier injection.
-  3. ``preset``: 16 curated presets (DeepSeek, Qwen, channel/token outliers, BF16/MXFP8 edges)
+  3. ``preset``: 18 curated presets (DeepSeek, calibrated Qwen2.5-3B, channel/token outliers, BF16/MXFP8 edges)
      composable with arbitrary parameter overrides.
   4. ``stress`` & ``cancel_pair``: Targeted BF16 & MXFP8 hardware corner cases (``bf16_edge``,
      ``e8m0_boundary``, ``high_crest``, ``zero_and_subnormal``, ``moe_unaligned_groups``, ``cancel_pair``).

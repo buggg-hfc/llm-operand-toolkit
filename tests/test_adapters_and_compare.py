@@ -23,9 +23,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def test_presets_integrity() -> None:
     names = list_presets()
-    assert len(names) >= 15
+    assert len(names) >= 18
     assert "dpsk_swiglu_act" in names
     assert "qwen_attn_act" in names
+    assert "qwen_attn_probs" in names
+    assert "qwen_massive_gate_act" in names
     assert "bf16_edge" in names
     assert "moe_unaligned_groups" in names
     for name in names:

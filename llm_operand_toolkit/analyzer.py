@@ -327,7 +327,7 @@ def analyze_single_tensor(
         scale_rule=sim_scale_rule,
         group_ends=group_ends if (x.ndim == 2 and group_ends is not None) else None,
     )
-    if identity.get("precision") in ("bf16", "fp32", "fp16"):
+    if identity.get("precision") in ("bf16", "fp32", "fp16") and x.ndim >= 2 and x.numel() >= 1024:
         prof["fp8_grid_init"] = detect_fp8_grid_init(x, prof["mxfp8_axis_neg1"], fp8_dtype)
     else:
         prof["fp8_grid_init"] = {
@@ -400,7 +400,8 @@ def aggregate_profiles(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
             )
 
     grid_entries = [e["fp8_grid_init"] for e in entries if e.get("fp8_grid_init", {}).get("enabled")]
-    if grid_entries:
+    pooled_sqnr = float((base.get("mxfp8_axis_neg1") or {}).get("sqnr_db", 0.0))
+    if grid_entries and len(grid_entries) * 2 >= len(entries) and pooled_sqnr >= 36.0:
         base["fp8_grid_init"] = {
             "enabled": True,
             "fp8_dtype": grid_entries[0].get("fp8_dtype", "float8_e4m3fn"),

@@ -24,11 +24,21 @@ cases:
   #   outlier_count: 8
   #   outlier_mult: 15.0
 
-  # 3. Qwen 风格：固定离群通道 + 导出 .npy
+  # 3. Qwen 实测校准：固定离群通道（.npy）、Softmax 概率低精度杀手、L1+ 巨型通道激活
   - name: 03_qwen_attn_channel_outliers
     preset: qwen_attn_act
     shape: [512, 2048]
     export_format: npy
+
+  - name: 03b_qwen_attn_probs_killer
+    preset: qwen_attn_probs
+    shape: [16, 64, 64]
+    pack_mxfp8: true
+    quant_axis: -1
+
+  - name: 03c_qwen_massive_gate_act
+    preset: qwen_massive_gate_act
+    shape: [512, 2048]
 
   # 4. 自定义方向特征：按列离群 + 按行块状零掩码 + 块首单点尖刺
   - name: 04_custom_directional_outliers

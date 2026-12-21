@@ -28,8 +28,22 @@
       "export_format": "npy"
     },
     {
-      "name": "04_qwen_sft_prompt_masked_grad",
+      "name": "04_qwen_sft_grad",
       "preset": "qwen_sft_grad",
+      "shape": [512, 2048],
+      "pack_mxfp8": true,
+      "quant_axis": -2
+    },
+    {
+      "name": "04b_qwen_attn_probs_killer",
+      "preset": "qwen_attn_probs",
+      "shape": [16, 64, 64],
+      "pack_mxfp8": true,
+      "quant_axis": -1
+    },
+    {
+      "name": "04c_qwen_massive_gate_act",
+      "preset": "qwen_massive_gate_act",
       "shape": [512, 2048]
     },
     {
