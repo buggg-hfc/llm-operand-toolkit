@@ -238,9 +238,58 @@ def test_visualizer_tables_ccdf_and_gallery(tmp_path: Path) -> None:
 
     res = generate_visualization_suite(str(p_path), str(tmp_path / "viz"), precision="bf16", step=30, tables_only=True)
     assert Path(res["notes_md"]).is_file()
+    assert Path(res["glossary_md"]).is_file()
     assert Path(res["gallery_html"]).is_file()
+    assert Path(res["tables"]["universal"]).is_file()
     assert Path(res["tables"]["summary"]).is_file()
     assert Path(res["tables"]["layerwise"]).is_file()
     assert Path(res["tables"]["moe"]).is_file()
     assert Path(res["tables"]["risk_ranking"]).is_file()
     assert "DeepSeek-V4.1" in Path(res["notes_md"]).read_text(encoding="utf-8")
+    assert "指标名词词典" in Path(res["gallery_html"]).read_text(encoding="utf-8")
+
+
+def test_universal_stats_matches_exact_gaussian() -> None:
+    from llm_operand_toolkit.universal_stats import (
+        METRIC_GLOSSARY,
+        compute_universal_stats,
+        gaussian_pareto_energy_share,
+        norm_ppf,
+    )
+
+    p_grid = sorted(
+        set(
+            [1e-6, 1e-4, 1e-3, 0.01, 0.05]
+            + [round(i * 0.01, 4) for i in range(1, 100)]
+            + [0.95, 0.99, 0.999, 0.9999, 1.0 - 1e-6]
+        )
+    )
+    q_grid = [norm_ppf(p) for p in p_grid]
+    gauss_prof = {
+        "global": {
+            "mean": 0.0,
+            "std": 1.0,
+            "rms": 1.0,
+            "min": q_grid[0],
+            "max": q_grid[-1],
+            "absmax": abs(q_grid[-1]),
+            "skewness": 0.0,
+            "excess_kurtosis": 0.0,
+            "exact_zero_ratio": 0.0,
+            "near_zero_ratio": 0.0,
+            "neg_ratio": 0.5,
+            "outlier_6sigma_ratio": 0.0,
+            "outlier_10sigma_ratio": 0.0,
+            "exp_hist": {"-1": 0.5, "0": 0.5},
+        },
+        "generative_model": {"q_grid_core": p_grid, "global_core_quantiles": q_grid},
+    }
+    u = compute_universal_stats(gauss_prof)
+    assert u["ks_vs_normal"] < 0.005
+    assert u["w1_vs_normal"] < 0.02
+    assert abs(u["iqr"] - 1.349) < 0.02
+    assert abs(u["mad"] - 0.6745) < 0.02
+    assert abs(u["outlier_3sigma_pct"] - 0.27) < 0.05
+    assert abs(u["tukey_iqr_outlier_pct"] - 0.70) < 0.10
+    assert abs(u["top_1_pct_energy_pct"] - gaussian_pareto_energy_share(0.01) * 100.0) < 1.0
+    assert len(METRIC_GLOSSARY) >= 20

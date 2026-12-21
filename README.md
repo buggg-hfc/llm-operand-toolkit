@@ -35,7 +35,8 @@ llm_operand_toolkit/
 │   ├── adapters.py             # 多格式 dump 加载器（dsv41 / ctlab_manifest / generic）
 │   ├── analyzer.py             # 多 GPU 并行特征分析引擎
 │   ├── comparator.py           # 跨模型特征对比引擎（JSON + MD + 交互式 HTML）
-│   ├── visualizer.py           # 汇报级 300-DPI 可视化图表 (13 图) + 5 份 CSV 数值导出 + 画廊
+│   ├── universal_stats.py      # 通用统计指标（分位数/IQR/MAD/KS/W1/帕累托能量）与大白话指标词典
+│   ├── visualizer.py           # 汇报级 300-DPI 图表 (18 图: 5 通用统计 + 13 深度透视) + 7 份 CSV + 画廊
 │   ├── presets.py              # 18 种实测校准预置模式与 10 种基础分布定义
 │   ├── generator.py            # 可配置/多模式/批量数据生成引擎
 │   ├── validator.py            # Real vs Synthetic vs Gaussian 闭环验收（兼容 dsv41 与 ctlab）
@@ -45,7 +46,7 @@ llm_operand_toolkit/
 │   └── sample_suite.yaml
 ├── scripts/                    # 免安装命令行入口
 │   ├── analyze_operands.py
-│   ├── plot_dpsk_analysis.py   # 一键导出汇报级高清 PNG 图表 + CSV 数值表 + HTML 图文画廊
+│   ├── plot_dpsk_analysis.py   # 一键导出汇报级高清 PNG 图表 + CSV 数值表 + 指标词典 + HTML 画廊
 │   ├── compare_models.py
 │   ├── gen_data.py
 │   ├── validate_gen.py
@@ -87,7 +88,7 @@ python3 scripts/analyze_operands.py \
     --ranks rank_0 rank_1 rank_2 rank_3 rank_4 rank_5 rank_6 rank_7 \
     --device cuda --num-gpus 8
 
-# (A2) 一键生成 DeepSeek 汇报级高清图表 (最多 13 张 300-DPI PNG) + 5 份 CSV 数值表 + HTML 画廊
+# (A2) 一键生成 DeepSeek 汇报级高清图表 (最多 18 张 300-DPI PNG) + CSV 数值表 + 指标词典 + HTML 画廊
 python3 scripts/plot_dpsk_analysis.py \
     --profiles ./output/dsv41/profiles.json \
     --raw-root /path/to/dsv41_work \

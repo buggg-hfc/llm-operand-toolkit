@@ -8,9 +8,10 @@ from typing import Any
 from .adapters import CtlabManifestAdapter, DeepSeekV41Adapter, GenericDirAdapter, detect_adapter
 from .comparator import compare_profile_dbs, write_comparison_outputs
 from .presets import BASE_DISTRIBUTIONS, PRESETS, get_preset, list_presets
+from .universal_stats import METRIC_GLOSSARY, compute_universal_stats
 from .visualizer import export_numeric_tables, generate_visualization_suite
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 _LAZY_EXPORTS = {
     "OperandGenerator": (".generator", "OperandGenerator"),
@@ -50,6 +51,7 @@ __all__ = [
     "DeepSeekV41Adapter",
     "FP8_SPECS",
     "GenericDirAdapter",
+    "METRIC_GLOSSARY",
     "OperandGenerator",
     "PRESETS",
     "Q_GRID_CORE",
@@ -58,6 +60,7 @@ __all__ = [
     "classify_distribution_tags",
     "compare_profile_dbs",
     "compute_e8m0_codes",
+    "compute_universal_stats",
     "detect_adapter",
     "eval_bf16_metrics",
     "eval_mxfp8_axis_metrics",

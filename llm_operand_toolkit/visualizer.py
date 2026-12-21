@@ -25,6 +25,14 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .universal_stats import (
+    build_empirical_pdf_bins,
+    compute_universal_stats,
+    gaussian_pareto_energy_share,
+    render_glossary_html_section,
+    render_glossary_markdown,
+)
+
 # ---------------------------------------------------------------------------
 # Constants, naming helpers & pure-Python data extraction (testable without matplotlib)
 # ---------------------------------------------------------------------------
@@ -375,6 +383,37 @@ def export_numeric_tables(
     agg = db.get("aggregated_profiles") or {}
     all_agg = [_extract_flat_record(k, v) for k, v in sorted(agg.items())]
 
+    # 0. Universal statistical & EDA metrics (model-agnostic)
+    target_univ_rows = dedup_primary_roles([r for r in all_agg if r["precision"] == precision and r["step"] == step])
+    if not target_univ_rows:
+        target_univ_rows = dedup_primary_roles(all_agg)
+    univ_export: List[Dict[str, Any]] = []
+    for r in target_univ_rows:
+        u = compute_universal_stats(r["_prof"])
+        univ_export.append(
+            {
+                "label": r["label"],
+                "module": r["module"],
+                "operand": r["operand"],
+                "shape": r["shape"],
+                **{k: v for k, v in u.items() if not k.startswith("_")},
+            }
+        )
+    univ_fields = [
+        "label", "module", "operand", "shape",
+        "mean", "std", "rms", "min", "p0_1", "p1", "p5", "p25", "median_p50", "p75", "p95", "p99", "p99_9", "p99_99", "max",
+        "absmax", "range", "iqr", "mad", "p50_abs", "p99_abs", "p99_over_p50_abs",
+        "dynamic_range_bits", "shannon_exp_entropy_bits",
+        "pos_pct", "neg_pct", "exact_zero_pct", "near_zero_pct",
+        "skewness", "excess_kurtosis",
+        "outlier_3sigma_pct", "outlier_5sigma_pct", "outlier_6sigma_pct", "outlier_10sigma_pct", "tukey_iqr_outlier_pct",
+        "ks_vs_normal", "w1_vs_normal",
+        "top_0_1_pct_energy_pct", "top_1_pct_energy_pct", "top_5_pct_energy_pct",
+    ]
+    p0 = os.path.join(tdir, "00_universal_statistics.csv")
+    _write_csv(p0, univ_export, univ_fields)
+    paths["universal"] = p0
+
     summary_fields = [
         "precision", "step", "module", "operand", "role", "shape",
         "rms", "absmax", "absmax_over_rms", "skewness", "excess_kurtosis",
@@ -586,7 +625,274 @@ def _save_fig(fig, path: str, dpi: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Tier 1 Figures (01..09) — generated directly from profiles.json
+# Universal EDA Figures (00a..00d) — model-agnostic classic statistics
+# ---------------------------------------------------------------------------
+
+
+def _plot_00a_boxplot_quantiles(rows: List[Dict[str, Any]], model_name: str, step: int, lang: str, out_dir: str, dpi: int) -> Optional[str]:
+    if not rows:
+        return None
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.8, 6.0), gridspec_kw={"width_ratios": [1.15, 1.0]})
+
+    enriched = [(r, compute_universal_stats(r["_prof"])) for r in rows]
+    y = np.arange(len(enriched))
+    labels = [r["label"] for r, _ in enriched]
+
+    # Left: RMS-normalized Boxplot + P1..P99 whiskers + P0.1/P99.9 markers vs Gaussian [-2.58, 2.58]
+    for i, (r, u) in enumerate(enriched):
+        s = max(u["rms"], 1e-12)
+        col = OPERAND_COLORS.get(r["operand"], "#64748b")
+        q1, med, q3 = u["p25"] / s, u["median_p50"] / s, u["p75"] / s
+        w_lo, w_hi = u["p1"] / s, u["p99"] / s
+        e_lo, e_hi = max(u["p0_1"] / s, -12.0), min(u["p99_9"] / s, 12.0)
+
+        ax1.plot([w_lo, w_hi], [y[i], y[i]], color=col, lw=1.8, alpha=0.85, zorder=2)
+        ax1.plot([w_lo, w_lo], [y[i] - 0.14, y[i] + 0.14], color=col, lw=1.5, zorder=2)
+        ax1.plot([w_hi, w_hi], [y[i] - 0.14, y[i] + 0.14], color=col, lw=1.5, zorder=2)
+        ax1.barh(y[i], max(q3 - q1, 0.04), left=q1, height=0.46, color=col, alpha=0.35, edgecolor=col, lw=1.4, zorder=3)
+        ax1.plot([med, med], [y[i] - 0.23, y[i] + 0.23], color="#0f172a", lw=2.2, zorder=4)
+        ax1.scatter([e_lo, e_hi], [y[i], y[i]], color="#dc2626", marker="d", s=26, zorder=5)
+
+    ax1.axvline(-2.576, color="#64748b", ls="--", lw=1.1, alpha=0.8)
+    ax1.axvline(2.576, color="#64748b", ls="--", lw=1.1, alpha=0.8, label=_txt(lang, "高斯 P1 / P99 (±2.58 RMS)", "Gaussian P1/P99 (±2.58 RMS)"))
+    ax1.axvline(0.0, color="#94a3b8", ls=":", lw=1.0)
+    ax1.set_xlim(-13.0, 13.0)
+    ax1.set_yticks(y)
+    ax1.set_yticklabels(labels)
+    ax1.set_xlabel(_txt(lang, "标准化数值 x / RMS (箱体=P25~P75, 须线=P1~P99, 红菱=P0.1/P99.9 封顶±12)", "Normalized x / RMS (Box=IQR, Whiskers=P1-P99, Diamonds=P0.1/P99.9)"))
+    ax1.set_title(_txt(lang, f"{model_name} 通用分位数箱线图 (Step {step})", f"{model_name} Universal Quantile Boxplot (Step {step})"))
+    ax1.legend(loc="lower right", fontsize=8.3)
+
+    # Right: Quantile Ladder P50(|x|) -> P99(|x|) -> P99.9 -> AbsMax (log scale)
+    for i, (r, u) in enumerate(enriched):
+        p50a = max(u["p50_abs"], 1e-10)
+        p99a = max(u["p99_abs"], 1e-10)
+        p999a = max(abs(u["p99_9"]), abs(u["p0_1"]), p99a)
+        amax = max(u["absmax"], p999a)
+        ax2.plot([p50a, amax], [y[i], y[i]], color="#94a3b8", lw=1.8, alpha=0.7, zorder=2)
+        ax2.scatter([p50a], [y[i]], color="#059669", s=42, zorder=3, label=_txt(lang, "P50(|x|) 中位幅值", "P50(|x|)") if i == 0 else None)
+        ax2.scatter([p99a], [y[i]], color="#2563eb", s=42, zorder=3, label="P99(|x|)" if i == 0 else None)
+        ax2.scatter([p999a], [y[i]], color="#f59e0b", s=46, marker="^", zorder=4, label="P99.9(|x|)" if i == 0 else None)
+        ax2.scatter([amax], [y[i]], color="#dc2626", s=50, marker="D", zorder=4, label="AbsMax" if i == 0 else None)
+        ax2.text(amax * 1.25, y[i], f"DR={u['dynamic_range_bits']:.1f}b", va="center", fontsize=8.0, color="#334155")
+
+    ax2.set_xscale("log")
+    all_lo = min(max(u["p50_abs"], 1e-10) for _, u in enriched)
+    all_hi = max(max(u["absmax"], 1e-10) for _, u in enriched)
+    ax2.set_xlim(all_lo * 0.3, all_hi * 18.0)
+    ax2.set_yticks(y)
+    ax2.set_yticklabels(labels)
+    ax2.set_xlabel(_txt(lang, "绝对幅值阶梯 (对数坐标, DR=log2(Max/P50))", "Magnitude Ladder (log scale, DR=log2(Max/P50))"))
+    ax2.set_title(_txt(lang, "中位数 → P99 → P99.9 → 极值动态阶梯", "Median -> P99 -> P99.9 -> AbsMax Ladder"))
+    ax2.legend(loc="lower right", fontsize=8.2)
+
+    fig.tight_layout()
+    return _save_fig(fig, os.path.join(out_dir, "figures", "00a_universal_boxplot_quantiles.png"), dpi)
+
+
+def _plot_00b_sign_and_normality(rows: List[Dict[str, Any]], model_name: str, step: int, lang: str, out_dir: str, dpi: int) -> Optional[str]:
+    if not rows:
+        return None
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.8, 5.8))
+    enriched = [(r, compute_universal_stats(r["_prof"])) for r in rows]
+    y = np.arange(len(enriched))
+    labels = [r["label"] for r, _ in enriched]
+
+    # Left: 100% stacked Pos% / Neg% / ExactZero%
+    pos_v = np.array([u["pos_pct"] for _, u in enriched])
+    neg_v = np.array([u["neg_pct"] for _, u in enriched])
+    zer_v = np.array([u["exact_zero_pct"] for _, u in enriched])
+
+    ax1.barh(y, pos_v, color="#3b82f6", alpha=0.88, height=0.66, label=_txt(lang, "正数 Pos (%)", "Positive (%)"))
+    ax1.barh(y, neg_v, left=pos_v, color="#f97316", alpha=0.85, height=0.66, label=_txt(lang, "负数 Neg (%)", "Negative (%)"))
+    ax1.barh(y, zer_v, left=pos_v + neg_v, color="#334155", alpha=0.9, height=0.66, label=_txt(lang, "精确零 Zero (%)", "Exact Zero (%)"))
+    ax1.axvline(50.0, color="#ffffff", ls="--", lw=1.2, alpha=0.85)
+    for i in range(len(enriched)):
+        if pos_v[i] >= 12:
+            ax1.text(pos_v[i] * 0.5, y[i], f"{pos_v[i]:.1f}%", ha="center", va="center", fontsize=8.0, color="#ffffff", fontweight="bold")
+        if neg_v[i] >= 12:
+            ax1.text(pos_v[i] + neg_v[i] * 0.5, y[i], f"{neg_v[i]:.1f}%", ha="center", va="center", fontsize=8.0, color="#ffffff", fontweight="bold")
+        if zer_v[i] >= 1.5:
+            ax1.text(101.2, y[i], f"0={zer_v[i]:.1f}%", va="center", fontsize=8.0, color="#334155")
+
+    ax1.set_xlim(0, 114)
+    ax1.set_yticks(y)
+    ax1.set_yticklabels(labels)
+    ax1.set_xlabel(_txt(lang, "元素占比 (%)", "Element Share (%)"))
+    ax1.set_title(_txt(lang, f"{model_name} 正负号对称性与精确零占比 (Step {step})", f"{model_name} Sign Symmetry & Zero Sparsity (Step {step})"))
+    ax1.legend(loc="lower right", fontsize=8.3)
+
+    # Right: Normality deviation (KS * 100) + Tukey 1.5*IQR outlier% + >3-sigma outlier%
+    ord2 = sorted(enriched, key=lambda pair: pair[1]["ks_vs_normal"])
+    y2 = np.arange(len(ord2))
+    h = 0.27
+    ks_v = [u["ks_vs_normal"] * 100.0 for _, u in ord2]
+    tk_v = [u["tukey_iqr_outlier_pct"] for _, u in ord2]
+    s3_v = [u["outlier_3sigma_pct"] for _, u in ord2]
+
+    ax2.barh(y2 + h, ks_v, height=h, color="#7c3aed", alpha=0.88, label=_txt(lang, "KS 偏离高斯 (×100, 0=高斯)", "KS vs Normal (x100)"))
+    ax2.barh(y2, tk_v, height=h, color="#d97706", alpha=0.88, label=_txt(lang, "Tukey 1.5×IQR 离群率 (%)", "Tukey 1.5xIQR Outliers (%)"))
+    ax2.barh(y2 - h, s3_v, height=h, color="#dc2626", alpha=0.88, label=_txt(lang, ">3σ 离群率 (%)", ">3-sigma Outliers (%)"))
+    ax2.axvline(0.70, color="#b45309", ls=":", lw=1.1, alpha=0.75)
+    ax2.axvline(0.27, color="#dc2626", ls="--", lw=1.0, alpha=0.65)
+
+    for i in range(len(ord2)):
+        ax2.text(ks_v[i] + 0.25, y2[i] + h, f"{ks_v[i]/100:.3f}", va="center", fontsize=7.8, color="#6d28d9")
+        ax2.text(tk_v[i] + 0.25, y2[i], f"{tk_v[i]:.1f}%", va="center", fontsize=7.8, color="#b45309")
+
+    ax2.set_yticks(y2)
+    ax2.set_yticklabels([r["label"] for r, _ in ord2])
+    ax2.set_xlim(0, max(ks_v + tk_v + s3_v + [10.0]) * 1.24)
+    ax2.set_xlabel(_txt(lang, "偏离值 / 离群百分比 (高斯基准: >3σ=0.27%, Tukey=0.70%, KS=0)", "Score / Outlier % (Gaussian: >3σ=0.27%, Tukey=0.70%, KS=0)"))
+    ax2.set_title(_txt(lang, "偏离正态程度 (KS 检验) 与通用离群值占比", "Normality Deviation (KS) & Standard Outlier Rates"))
+    ax2.legend(loc="lower right", fontsize=8.1)
+
+    fig.tight_layout()
+    return _save_fig(fig, os.path.join(out_dir, "figures", "00b_sign_sparsity_and_normality.png"), dpi)
+
+
+def _plot_00c_energy_pareto(rows: List[Dict[str, Any]], model_name: str, step: int, lang: str, out_dir: str, dpi: int) -> Optional[str]:
+    if not rows:
+        return None
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.8, 5.6), gridspec_kw={"width_ratios": [1.1, 1.0]})
+    enriched = [(r, compute_universal_stats(r["_prof"])) for r in rows]
+
+    # Left: Pareto Energy Concentration Curves (Top-k% largest |x| -> % of total ∑x²)
+    picks = [
+        ("ffn.experts.down_proj", "activation", "#dc2626", "moe.down | act"),
+        ("attn.wq_a", "activation", "#2563eb", "wq_a | act"),
+        ("ffn.experts.gate_up_proj", "activation_grad", "#ea580c", "moe.gate_up | grad"),
+        ("attn.wq_b", "activation_grad", "#9333ea", "wq_b | grad"),
+        ("ffn.experts.down_proj", "weights", "#059669", "moe.down | wt"),
+    ]
+    g_x = np.logspace(-4, 0, 120)
+    g_y = [gaussian_pareto_energy_share(f) * 100.0 for f in g_x]
+    ax1.plot(g_x * 100.0, g_y, color="#64748b", ls="--", lw=2.0, label=_txt(lang, "标准高斯理论曲线 (Top1%=8.6%)", "Gaussian Baseline (Top1%=8.6%)"))
+
+    for mod, op, col, lbl in picks:
+        hit = next(((r, u) for r, u in enriched if r["module"] == mod and r["operand"] == op), None)
+        if not hit:
+            continue
+        _, u = hit
+        px = np.array(u["_pareto_x"]) * 100.0
+        py = np.array(u["_pareto_y"]) * 100.0
+        mask = px >= 0.005
+        if np.any(mask):
+            ax1.plot(px[mask], py[mask], lw=2.2, color=col, label=f"{lbl} (Top1%={u['top_1_pct_energy_pct']:.1f}%)")
+
+    ax1.set_xscale("log")
+    ax1.set_xlim(0.01, 100.0)
+    ax1.set_ylim(0, 103)
+    ax1.axvline(1.0, color="#94a3b8", ls=":", lw=1.1)
+    ax1.set_xlabel(_txt(lang, "幅值最大的前 k% 元素占比 (对数坐标)", "Top k% Largest-Magnitude Elements (log scale)"))
+    ax1.set_ylabel(_txt(lang, "占总平方能量 ∑x² 的累计比例 (%)", "Cumulative Share of Total Energy ∑x² (%)"))
+    ax1.set_title(_txt(lang, f"{model_name} 帕累托能量集中度曲线 (Step {step})", f"{model_name} Pareto Signal Energy Concentration (Step {step})"))
+    ax1.legend(loc="lower right", fontsize=8.2)
+
+    # Right: Ranked Top 0.1% and Top 1% energy shares
+    ord2 = sorted(enriched, key=lambda pair: pair[1]["top_1_pct_energy_pct"])
+    y2 = np.arange(len(ord2))
+    h = 0.36
+    e01 = [u["top_0_1_pct_energy_pct"] for _, u in ord2]
+    e1 = [u["top_1_pct_energy_pct"] for _, u in ord2]
+
+    ax2.barh(y2 + h / 2, e1, height=h, color="#2563eb", alpha=0.88, label=_txt(lang, "Top 1% 元素能量占比 (%)", "Top 1% Energy Share (%)"))
+    ax2.barh(y2 - h / 2, e01, height=h, color="#dc2626", alpha=0.88, label=_txt(lang, "Top 0.1% 元素能量占比 (%)", "Top 0.1% Energy Share (%)"))
+    ax2.axvline(8.6, color="#2563eb", ls="--", lw=1.1, alpha=0.65)
+    ax2.axvline(1.3, color="#dc2626", ls=":", lw=1.1, alpha=0.65)
+    for i in range(len(ord2)):
+        ax2.text(e1[i] + 0.6, y2[i] + h / 2, f"{e1[i]:.1f}%", va="center", fontsize=8.0, color="#1d4ed8")
+        ax2.text(e01[i] + 0.6, y2[i] - h / 2, f"{e01[i]:.1f}%", va="center", fontsize=8.0, color="#b91c1c")
+
+    ax2.set_yticks(y2)
+    ax2.set_yticklabels([r["label"] for r, _ in ord2])
+    ax2.set_xlim(0, max(e1 + [25.0]) * 1.24)
+    ax2.set_xlabel(_txt(lang, "能量占比 % (虚线为高斯基准: Top0.1%=1.3%, Top1%=8.6%)", "Energy Share % (Gaussian: Top0.1%=1.3%, Top1%=8.6%)"))
+    ax2.set_title(_txt(lang, "极少数离群元素对总能量的主导程度", "Dominance of Extreme Elements in Total Energy"))
+    ax2.legend(loc="lower right", fontsize=8.2)
+
+    fig.tight_layout()
+    return _save_fig(fig, os.path.join(out_dir, "figures", "00c_energy_concentration_pareto.png"), dpi)
+
+
+def _plot_00d_universal_histograms(rows: List[Dict[str, Any]], model_name: str, step: int, lang: str, out_dir: str, dpi: int) -> Optional[str]:
+    if not rows:
+        return None
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    wanted = [
+        ("ffn.experts.down_proj", "activation", _txt(lang, "moe.down | 激活 (强正偏重尾)", "moe.down | Activation (Pos-Skew Heavy Tail)")),
+        ("attn.wq_a", "activation", _txt(lang, "attn.wq_a | 激活 (负偏通道离群)", "attn.wq_a | Activation (Neg-Skew)")),
+        ("ffn.experts.gate_up_proj", "activation_grad", _txt(lang, "moe.gate_up | 梯度 (对称尖峰重尾)", "moe.gate_up | Grad (Peaked Heavy Tail)")),
+        ("ffn.experts.down_proj", "weights", _txt(lang, "moe.down | 权重 (近高斯对照)", "moe.down | Weights (Near-Gaussian)")),
+    ]
+    selected = []
+    for mod, op, title in wanted:
+        r = next((x for x in rows if x["module"] == mod and x["operand"] == op), None)
+        if r is not None:
+            selected.append((r, title))
+    if not selected:
+        selected = [(r, r["label"]) for r in rows[:4]]
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.8, 9.0))
+    for idx, ax in enumerate(axes.ravel()):
+        if idx >= len(selected):
+            ax.axis("off")
+            continue
+        r, title = selected[idx]
+        u = compute_universal_stats(r["_prof"])
+        xs, dens = build_empirical_pdf_bins(r["_prof"], n_bins=72)
+        if not xs:
+            ax.text(0.5, 0.5, "No quantile table", ha="center", va="center", transform=ax.transAxes)
+            continue
+        xs_arr = np.array(xs)
+        dens_arr = np.array(dens)
+        width = (xs_arr[1] - xs_arr[0]) * 0.92 if len(xs_arr) > 1 else 1.0
+        col = OPERAND_COLORS.get(r["operand"], "#2563eb")
+        ax.bar(xs_arr, dens_arr, width=width, color=col, alpha=0.55, edgecolor=col, lw=0.4, label=_txt(lang, "真实经验密度", "Empirical PDF"))
+
+        mu, sd = u["mean"], max(u["std"], 1e-12)
+        g_pdf = np.exp(-0.5 * ((xs_arr - mu) / sd) ** 2) / (sd * math.sqrt(2.0 * math.pi))
+        ax.plot(xs_arr, g_pdf, color="#dc2626", ls="--", lw=2.0, label=_txt(lang, "同均值同方差高斯拟合", "Matched Gaussian Fit"))
+        ax.set_yscale("log")
+        nz_d = dens_arr[dens_arr > 0]
+        if nz_d.size > 0:
+            ax.set_ylim(float(np.min(nz_d)) * 0.3, float(max(np.max(dens_arr), np.max(g_pdf))) * 2.5)
+        ax.set_xlabel(_txt(lang, "张量数值 x (展示区间 [P0.1, P99.9])", "Tensor Value x ([P0.1, P99.9])"))
+        ax.set_ylabel(_txt(lang, "概率密度 (对数纵轴)", "Probability Density (log)"))
+        ax.set_title(title, fontsize=11.0)
+        ax.text(
+            0.03,
+            0.06,
+            f"Mean={mu:.2e}, Std={sd:.2e}\nKS={u['ks_vs_normal']:.3f} | W1={u['w1_vs_normal']:.3f}\n>3σ={u['outlier_3sigma_pct']:.2f}% | Tukey={u['tukey_iqr_outlier_pct']:.1f}%",
+            transform=ax.transAxes,
+            fontsize=8.3,
+            bbox={"boxstyle": "round,pad=0.35", "facecolor": "#ffffff", "edgecolor": "#cbd5e1", "alpha": 0.92},
+        )
+        ax.legend(loc="upper right", fontsize=8.3)
+
+    fig.suptitle(
+        _txt(lang, f"{model_name} 通用概率分布直方图 vs 同参数正态拟合 (Step {step})", f"{model_name} Empirical Distribution Histograms vs Gaussian Fit (Step {step})"),
+        fontsize=13.5,
+        fontweight="bold",
+        y=1.01,
+    )
+    fig.tight_layout()
+    return _save_fig(fig, os.path.join(out_dir, "figures", "00d_universal_histograms_normal_fit.png"), dpi)
+
+
+# ---------------------------------------------------------------------------
+# Tier 1 Specialized Figures (01..09) — generated directly from profiles.json
 # ---------------------------------------------------------------------------
 
 
@@ -1506,6 +1812,111 @@ def _plot_tier2_raw_xray(
     else:
         plt.close(fig)
 
+    # --- Fig 00e: Universal Multi-Format Quantization Precision Benchmark ---
+    from .metrics import safe_sqnr_metrics
+
+    fmt_names = ["FP16", "BF16", "INT8 (Per-Tensor)", "FP8 (Per-Tensor)", "FP8 (Per-Row)", "MXFP8 (Block-32)"]
+    fmt_colors = ["#0ea5e9", "#059669", "#9333ea", "#dc2626", "#f59e0b", "#2563eb"]
+    bench_rows: List[Dict[str, Any]] = []
+    sqnr_mat: List[List[float]] = []
+    rell2_mat: List[List[float]] = []
+    op_labels: List[str] = []
+
+    for mod, op, _, ten in loaded:
+        xf = ten.float()
+        if xf.ndim == 3:
+            xf = xf[0]
+        lbl = short_label(mod, op)
+        op_labels.append(lbl)
+        cur_sqnr: List[float] = []
+        cur_l2: List[float] = []
+
+        # 1. FP16
+        q_fp16 = xf.to(torch.float16).float()
+        q_fp16 = torch.where(torch.isfinite(q_fp16), q_fp16, torch.zeros_like(q_fp16))
+        # 2. BF16
+        q_bf16 = xf.to(torch.bfloat16).float()
+        # 3. INT8 Symmetric Per-Tensor
+        amax_t = float(xf.abs().max().item())
+        sc_int8 = max(amax_t / 127.0, 1e-30)
+        q_int8_t = torch.round(xf / sc_int8).clamp(-127.0, 127.0) * sc_int8
+        # 4. FP8 E4M3 Per-Tensor
+        sc_t = max(amax_t / 448.0, 1e-30)
+        q_fp8_t = (xf / sc_t).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * sc_t
+        # 5. FP8 E4M3 Per-Row
+        amax_r = xf.abs().amax(dim=-1, keepdim=True).clamp_min(1e-30)
+        sc_r = amax_r / 448.0
+        q_fp8_r = (xf / sc_r).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * sc_r
+        # 6. MXFP8 E4M3 Block-32 (Ascend ocp_floor, axis=-1)
+        q_mx = pack_ascend_mxfp8(xf, axis=-1, fp8_dtype_name="float8_e4m3fn", block_size=32, scale_rule="ocp_floor")["dequantized"]
+
+        nz_mask = xf != 0
+        nz_cnt = max(int(nz_mask.sum().item()), 1)
+        for fname, q in zip(fmt_names, [q_fp16, q_bf16, q_int8_t, q_fp8_t, q_fp8_r, q_mx]):
+            sq, rl2, cos = safe_sqnr_metrics(xf, q)
+            mae = float((xf - q).abs().mean().item())
+            max_e = float((xf - q).abs().max().item())
+            zf = float((nz_mask & (q == 0)).sum().item()) / nz_cnt * 100.0
+            cur_sqnr.append(min(sq, 80.0))
+            cur_l2.append(max(rl2 * 100.0, 1e-4))
+            bench_rows.append(
+                {
+                    "operand": lbl,
+                    "format": fname,
+                    "sqnr_db": round(sq, 2),
+                    "rel_l2_pct": round(rl2 * 100.0, 4),
+                    "cosine_sim": round(cos, 6),
+                    "mae": round(mae, 8),
+                    "max_abs_err": round(max_e, 8),
+                    "zero_flush_pct": round(zf, 4),
+                }
+            )
+        sqnr_mat.append(cur_sqnr)
+        rell2_mat.append(cur_l2)
+
+    if bench_rows:
+        _write_csv(
+            os.path.join(out_dir, "tables", "00b_quant_format_benchmark.csv"),
+            bench_rows,
+            ["operand", "format", "sqnr_db", "rel_l2_pct", "cosine_sim", "mae", "max_abs_err", "zero_flush_pct"],
+        )
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.4, 5.8))
+        x = np.arange(len(op_labels))
+        w = 0.82 / len(fmt_names)
+        for fi, fname in enumerate(fmt_names):
+            off = (fi - (len(fmt_names) - 1) / 2.0) * w
+            vs = [sqnr_mat[oi][fi] for oi in range(len(op_labels))]
+            vl = [rell2_mat[oi][fi] for oi in range(len(op_labels))]
+            b1 = ax1.bar(x + off, vs, width=w * 0.90, color=fmt_colors[fi], alpha=0.88, label=fname)
+            ax2.bar(x + off, vl, width=w * 0.90, color=fmt_colors[fi], alpha=0.88, label=fname)
+            for bi, b in enumerate(b1):
+                tag = ">80" if vs[bi] >= 79.95 else f"{vs[bi]:.1f}"
+                ax1.text(b.get_x() + b.get_width() / 2.0, b.get_height() + 0.8, tag, ha="center", va="bottom", fontsize=7.0, rotation=90)
+
+        ax1.axhline(30.0, color="#64748b", ls="--", lw=1.1, alpha=0.75)
+        ax1.set_xticks(x)
+        ax1.set_xticklabels(op_labels)
+        ax1.set_ylim(0, 94)
+        ax1.set_ylabel(_txt(lang, "量化信噪比 SQNR (dB, 越高越清晰; 源为 BF16 时 BF16 为无损 >80)", "Quantization SQNR (dB, higher is better; capped 80)"))
+        ax1.set_title(_txt(lang, "多数值格式精度横评：SQNR (dB)", "Multi-Format Precision Benchmark: SQNR (dB)"))
+        ax1.legend(loc="upper left", fontsize=7.8, ncol=2)
+
+        ax2.set_yscale("log")
+        ax2.set_xticks(x)
+        ax2.set_xticklabels(op_labels)
+        ax2.set_ylabel(_txt(lang, "相对 L2 误差 % (对数, 越低越好)", "Relative L2 Error % (log, lower is better)"))
+        ax2.set_title(_txt(lang, "多数值格式相对误差对比 (说明为何 Per-Tensor INT8/FP8 会崩)", "Relative L2 Error Across Formats (Why Block-32 MXFP8 Matters)"))
+        ax2.legend(loc="upper right", fontsize=7.8, ncol=2)
+
+        fig.suptitle(
+            _txt(lang, f"DeepSeek-V4.1 通用多精度格式横评 ({step_dir} · {raw_layer} · 实测张量)", f"DeepSeek-V4.1 Universal Numeric Format Benchmark ({step_dir} · {raw_layer})"),
+            fontsize=13.5,
+            fontweight="bold",
+            y=1.02,
+        )
+        fig.tight_layout()
+        out_figs["fig00e_quant_benchmark"] = _save_fig(fig, os.path.join(out_dir, "figures", "00e_quant_format_benchmark.png"), dpi)
+
     return out_figs
 
 
@@ -1514,6 +1925,36 @@ def _plot_tier2_raw_xray(
 # ---------------------------------------------------------------------------
 
 FIGURE_META: List[Tuple[str, str, str, str]] = [
+    (
+        "00a_universal_boxplot_quantiles.png",
+        "通用图 0A · 分位数箱线图与幅值阶梯（P1 / P25 / P50 / P75 / P99 / Max）",
+        "最通用的统计学分布总览：展示各张量四分位箱体（IQR）、P1–P99 须线、P0.1/P99.9 极尾与中位到极值的动态阶梯。",
+        "零门槛一眼看出主体集中范围与极端尾部拉长倍数（动态范围 Dynamic Range 最高超过 6 bits），清晰对比常规正态 ±2.58 RMS 基准。",
+    ),
+    (
+        "00b_sign_sparsity_and_normality.png",
+        "通用图 0B · 正负零符号构成 & 偏离正态检验（KS 距离 / Tukey 1.5×IQR / >3σ）",
+        "左图展示正数/负数/精确零比例；右图用经典统计指标（KS 距离、箱线图 1.5×IQR 离群率、>3σ 离群率）对比高斯理论值。",
+        "量化证明核心激活与梯度显著偏离正态分布（KS 偏离大、离群率远超正态 0.27% / 0.70% 理论基准），不能用普通高斯随机矩阵替代。",
+    ),
+    (
+        "00c_energy_concentration_pareto.png",
+        "通用图 0C · 帕累托能量集中度曲线（Top-k% 最大元素占总能量 ∑x² 比例）",
+        "采用通用的“二八定律”视角，统计幅值最大的前 0.1% / 1% / 5% 元素主导了多少总平方能量，并与标准高斯理论曲线对比。",
+        "汇报最易懂的离群值破坏力证据：高斯分布 Top 0.1% 仅占 1.3% 能量，而重尾激活/梯度中极少数离群点占据了不成比例的巨大能量，一旦截断立即损毁 MatMul 精度。",
+    ),
+    (
+        "00d_universal_histograms_normal_fit.png",
+        "通用图 0D · 通用概率分布直方图 vs 同均值同方差正态拟合",
+        "最经典的概率密度直方图（对数纵轴兼顾主体与尾部），叠画同均值同标准差的高斯钟形曲线，并标注 KS / W1 / 离群率。",
+        "直观呈现“尖峰厚尾”与“左右不对称”的真实形状，让非专业听众也能一眼看清模型真实数据与钟形正态分布的差距。",
+    ),
+    (
+        "00e_quant_format_benchmark.png",
+        "通用图 0E · 多数值格式精度横评（FP16 / BF16 / INT8 / Per-Tensor FP8 / Per-Row FP8 / MXFP8）",
+        "在同一批真实 DeepSeek 张量上对比 6 种通用低精度格式的 SQNR (dB) 与 Relative L2 Error (%)。",
+        "一图回答“为什么要引入 Block-32 MXFP8”：在强离群张量上 Per-Tensor INT8/FP8 误差飙升，而每 32 元素共享缩放的 MXFP8 能把误差压回 ~3% 以内（~30 dB）；同时暴露 FP16 在 1e-6 梯度下的下溢短板。",
+    ),
     (
         "01_magnitude_and_exp_spectrum.png",
         "图 1 · 全局量级谱与二进制指数跨度",
@@ -1741,14 +2182,18 @@ def write_presentation_outputs(
   <div class="wrap">
     <header class="hero">
       <h1>{html.escape(model_name)} 数值特征可视化汇报画廊</h1>
-      <p class="sub">基准切片：{html.escape(precision.upper())} · Step {step} · 共生成 {len(existing_figs)} 张 300 DPI 高清图表与 {len(table_paths)} 份 CSV 数值表（见 <code>tables/</code> 与 <code>presentation_notes.md</code>）</p>
+      <p class="sub">基准切片：{html.escape(precision.upper())} · Step {step} · 共生成 {len(existing_figs)} 张 300 DPI 高清图表与 {len(table_paths)} 份 CSV 数值表（见 <code>tables/</code>、<code>presentation_notes.md</code> 与 <code>metric_glossary.md</code>）</p>
       <div class="kpis">{kpi_html}</div>
     </header>
+    {render_glossary_html_section()}
     {''.join(cards_html)}
   </div>
 </body>
 </html>
 """
+    glossary_path = os.path.join(out_dir, "metric_glossary.md")
+    Path(glossary_path).write_text(render_glossary_markdown(), encoding="utf-8")
+
     html_path = os.path.join(out_dir, "report_gallery.html")
     Path(html_path).write_text(gallery_html, encoding="utf-8")
     return md_path, html_path
@@ -1799,6 +2244,10 @@ def generate_visualization_suite(
         print(f"[viz] Model={model_name} | Slice={eff_prec} step={eff_step} | Chart language='{eff_lang}' | DPI={dpi}")
 
         tier1_jobs = [
+            ("fig00a_boxplot", lambda: _plot_00a_boxplot_quantiles(rows, model_name, eff_step, eff_lang, out_dir, dpi)),
+            ("fig00b_sign_normality", lambda: _plot_00b_sign_and_normality(rows, model_name, eff_step, eff_lang, out_dir, dpi)),
+            ("fig00c_energy_pareto", lambda: _plot_00c_energy_pareto(rows, model_name, eff_step, eff_lang, out_dir, dpi)),
+            ("fig00d_histograms", lambda: _plot_00d_universal_histograms(rows, model_name, eff_step, eff_lang, out_dir, dpi)),
             ("fig01_magnitude_exp", lambda: _plot_01_magnitude_and_exp(rows, model_name, eff_step, eff_lang, out_dir, dpi)),
             ("fig02_tail_quadrant", lambda: _plot_02_tail_quadrant(rows, model_name, eff_step, eff_lang, out_dir, dpi)),
             ("fig03_directional", lambda: _plot_03_directional_outliers(rows, model_name, eff_step, eff_lang, out_dir, dpi)),
@@ -1830,6 +2279,9 @@ def generate_visualization_suite(
             for k, p in t2.items():
                 fig_paths[k] = p
                 print(f"  [+] {os.path.relpath(p, out_dir)}")
+            qbench_csv = os.path.join(out_dir, "tables", "00b_quant_format_benchmark.csv")
+            if os.path.isfile(qbench_csv):
+                table_paths["quant_benchmark"] = qbench_csv
 
     md_path, html_path = write_presentation_outputs(
         db=db,
@@ -1840,12 +2292,14 @@ def generate_visualization_suite(
         step=eff_step,
         table_paths=table_paths,
     )
+    glossary_path = os.path.join(out_dir, "metric_glossary.md")
     print(
         f"[viz] Done! Generated {len(fig_paths)} PNG figures + {len(table_paths)} CSV tables:\n"
-        f"  - Gallery : {html_path}\n"
-        f"  - Notes   : {md_path}\n"
-        f"  - Tables  : {os.path.join(out_dir, 'tables')}\n"
-        f"  - Figures : {os.path.join(out_dir, 'figures')}"
+        f"  - Gallery  : {html_path}\n"
+        f"  - Glossary : {glossary_path}\n"
+        f"  - Notes    : {md_path}\n"
+        f"  - Tables   : {os.path.join(out_dir, 'tables')}\n"
+        f"  - Figures  : {os.path.join(out_dir, 'figures')}"
     )
     return {
         "model_name": model_name,
@@ -1855,6 +2309,7 @@ def generate_visualization_suite(
         "tables": table_paths,
         "figures": fig_paths,
         "notes_md": md_path,
+        "glossary_md": glossary_path,
         "gallery_html": html_path,
     }
 
