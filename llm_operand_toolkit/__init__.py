@@ -9,10 +9,16 @@ from .adapters import CtlabManifestAdapter, DeepSeekV41Adapter, GenericDirAdapte
 from .comparator import compare_profile_dbs, write_comparison_outputs
 from .ppt_exporter import build_executive_summary_data, export_executive_presentation
 from .presets import BASE_DISTRIBUTIONS, PRESETS, get_preset, list_presets
+from .spatial_analyzer import (
+    analyze_tensor_spatial_features,
+    compute_cross_slice_persistence,
+    detect_column_periodicity,
+    run_spatial_analysis,
+)
 from .universal_stats import METRIC_GLOSSARY, compute_universal_stats
 from .visualizer import export_numeric_tables, generate_visualization_suite
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 
 _LAZY_EXPORTS = {
     "OperandGenerator": (".generator", "OperandGenerator"),
@@ -58,12 +64,15 @@ __all__ = [
     "Q_GRID_CORE",
     "Q_GRID_STRUCT",
     "align_marginal_quantiles",
+    "analyze_tensor_spatial_features",
     "build_executive_summary_data",
     "classify_distribution_tags",
     "compare_profile_dbs",
+    "compute_cross_slice_persistence",
     "compute_e8m0_codes",
     "compute_universal_stats",
     "detect_adapter",
+    "detect_column_periodicity",
     "eval_bf16_metrics",
     "eval_mxfp8_axis_metrics",
     "expand_ascend_e8m0_scale",
@@ -78,6 +87,7 @@ __all__ = [
     "pack_ascend_mxfp8",
     "parse_shape",
     "run_batch_config",
+    "run_spatial_analysis",
     "safe_rms",
     "safe_sqnr_metrics",
     "sample_empirical_cdf",

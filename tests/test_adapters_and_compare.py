@@ -418,3 +418,46 @@ def test_executive_ppt_exporter_generates_html_deck(tmp_path: Path) -> None:
     assert res["summary"]["peak_zero_row_pct"] == 41.6
     assert res["summary"]["moe_non32_pct"] == 89.1
 
+
+def test_spatial_periodicity_zero_runs_and_persistence() -> None:
+    from llm_operand_toolkit.spatial_analyzer import (
+        compute_cross_slice_persistence,
+        detect_column_periodicity,
+        jaccard_similarity,
+        render_spatial_markdown,
+        spearman_rank_corr,
+        summarize_zero_row_runs,
+    )
+
+    # Periodic head_dim=128 signal across 1024 columns (e.g., Q-nope vs Q-rope)
+    col_rms = [4.0 if (i % 128) >= 96 else 1.0 for i in range(1024)]
+    per = detect_column_periodicity(col_rms)
+    assert per["dominant_period"] == 128
+    assert per["dominant_period_corr"] > 0.7
+    assert per["head_fold_max_over_min"] >= 3.9
+
+    # Contiguous tail zero rows
+    z_flags = [False] * 70 + [True] * 30
+    zr = summarize_zero_row_runs(z_flags)
+    assert zr["zero_row_pct"] == 30.0
+    assert zr["num_runs"] == 1
+    assert zr["max_run_len"] == 30
+    assert zr["location_tag"] == "tail_concentrated"
+
+    # Cross-step / cross-layer persistence
+    assert abs(jaccard_similarity([1, 2, 3], [2, 3, 4]) - 0.5) < 1e-6
+    assert spearman_rank_corr([1.0, 2.0, 3.0, 4.0], [10.0, 20.0, 30.0, 40.0]) > 0.99
+
+    recs = [
+        {"precision": "bf16", "step": 1, "layer": 0, "rank": 0, "module": "attn.wq_a", "operand": "activation", "top_channel_ids": [5, 10, 20], "_col_rms_vec": [1.0, 5.0, 2.0, 8.0]},
+        {"precision": "bf16", "step": 30, "layer": 0, "rank": 0, "module": "attn.wq_a", "operand": "activation", "top_channel_ids": [5, 10, 20], "_col_rms_vec": [1.1, 4.9, 2.1, 8.2]},
+        {"precision": "mxfp8", "step": 30, "layer": 0, "rank": 0, "module": "attn.wq_a", "operand": "activation", "top_channel_ids": [5, 10, 25], "_col_rms_vec": [1.0, 4.8, 2.2, 7.9]},
+    ]
+    pers = compute_cross_slice_persistence(recs)
+    p0 = pers["attn.wq_a|activation"]
+    assert p0["cross_step_jaccard"] == 1.0
+    assert p0["cross_prec_jaccard"] == 0.5
+    md = render_spatial_markdown("DeepSeek-V4.1", [], pers)
+    assert "跨步 Step" in md
+
+

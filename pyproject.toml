@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-operand-toolkit"
-version = "2.3.0"
+version = "2.4.0"
 description = "General-purpose LLM BF16/MXFP8 operand distribution characterization, cross-model comparison (DeepSeek/Qwen), and configurable synthetic data generator"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -32,6 +32,7 @@ llm-validate = "llm_operand_toolkit.validator:main"
 llm-report = "llm_operand_toolkit.report_builder:main"
 llm-plot-analysis = "llm_operand_toolkit.visualizer:main"
 llm-export-ppt = "llm_operand_toolkit.ppt_exporter:main"
+llm-spatial = "llm_operand_toolkit.spatial_analyzer:main"
 
 [tool.setuptools.packages.find]
 include = ["llm_operand_toolkit*"]
