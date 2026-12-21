@@ -37,6 +37,7 @@ llm_operand_toolkit/
 │   ├── comparator.py           # 跨模型特征对比引擎（JSON + MD + 交互式 HTML）
 │   ├── universal_stats.py      # 通用统计指标（分位数/IQR/MAD/KS/W1/帕累托能量）与大白话指标词典
 │   ├── visualizer.py           # 汇报级 300-DPI 图表 (18 图: 5 通用统计 + 13 深度透视) + 7 份 CSV + 画廊
+│   ├── ppt_exporter.py         # 领导汇报精简版 PPT 生成器（8 页可编辑 .pptx + 单文件离线 HTML）
 │   ├── presets.py              # 18 种实测校准预置模式与 10 种基础分布定义
 │   ├── generator.py            # 可配置/多模式/批量数据生成引擎
 │   ├── validator.py            # Real vs Synthetic vs Gaussian 闭环验收（兼容 dsv41 与 ctlab）
@@ -47,6 +48,7 @@ llm_operand_toolkit/
 ├── scripts/                    # 免安装命令行入口
 │   ├── analyze_operands.py
 │   ├── plot_dpsk_analysis.py   # 一键导出汇报级高清 PNG 图表 + CSV 数值表 + 指标词典 + HTML 画廊
+│   ├── export_exec_ppt.py      # 一键生成 8 页领导汇报版 PPT（.pptx + 单文件离线 HTML）
 │   ├── compare_models.py
 │   ├── gen_data.py
 │   ├── validate_gen.py
@@ -72,8 +74,8 @@ llm_operand_toolkit/
 
 ```bash
 pip install -r requirements.txt
-# 可选：安装 matplotlib 生成 300-DPI 汇报图表，安装 PyYAML 支持 .yaml 批量配置
-pip install -e ".[viz,yaml]"
+# 可选：安装 matplotlib 生成 300-DPI 图表，安装 python-pptx 导出可编辑 .pptx，安装 PyYAML 支持 .yaml 配置
+pip install -e ".[viz,ppt,yaml]"
 ```
 
 ### 2. 分析 DeepSeek V4.1 与 Qwen2.5-3B dump 数据
@@ -94,6 +96,13 @@ python3 scripts/plot_dpsk_analysis.py \
     --raw-root /path/to/dsv41_work \
     --out-dir ./output/dsv41_viz \
     --precision bf16 --step 30
+
+# (A3) 一键导出 8 页领导汇报精简版 PPT（可编辑 .pptx + 单文件离线 HTML，自动嵌入核心图表与口播提示）
+python3 scripts/export_exec_ppt.py \
+    --profiles ./output/dsv41/profiles.json \
+    --viz-dir ./output/dsv41_viz \
+    --compare-json ./output/dpsk_vs_qwen/cross_model_comparison.json \
+    --out-dir ./output/exec_ppt
 
 # (B) 分析 Qwen2.5-3B ctlab dump（自动识别 manifest.json + tensors/*.npy）
 python3 scripts/analyze_operands.py \

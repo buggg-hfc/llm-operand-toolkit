@@ -7,11 +7,12 @@ from typing import Any
 
 from .adapters import CtlabManifestAdapter, DeepSeekV41Adapter, GenericDirAdapter, detect_adapter
 from .comparator import compare_profile_dbs, write_comparison_outputs
+from .ppt_exporter import build_executive_summary_data, export_executive_presentation
 from .presets import BASE_DISTRIBUTIONS, PRESETS, get_preset, list_presets
 from .universal_stats import METRIC_GLOSSARY, compute_universal_stats
 from .visualizer import export_numeric_tables, generate_visualization_suite
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 _LAZY_EXPORTS = {
     "OperandGenerator": (".generator", "OperandGenerator"),
@@ -57,6 +58,7 @@ __all__ = [
     "Q_GRID_CORE",
     "Q_GRID_STRUCT",
     "align_marginal_quantiles",
+    "build_executive_summary_data",
     "classify_distribution_tags",
     "compare_profile_dbs",
     "compute_e8m0_codes",
@@ -65,6 +67,7 @@ __all__ = [
     "eval_bf16_metrics",
     "eval_mxfp8_axis_metrics",
     "expand_ascend_e8m0_scale",
+    "export_executive_presentation",
     "export_numeric_tables",
     "fast_quantiles",
     "generate_visualization_suite",

@@ -293,3 +293,128 @@ def test_universal_stats_matches_exact_gaussian() -> None:
     assert abs(u["tukey_iqr_outlier_pct"] - 0.70) < 0.10
     assert abs(u["top_1_pct_energy_pct"] - gaussian_pareto_energy_share(0.01) * 100.0) < 1.0
     assert len(METRIC_GLOSSARY) >= 20
+
+
+def test_executive_ppt_exporter_generates_html_deck(tmp_path: Path) -> None:
+    from llm_operand_toolkit.ppt_exporter import export_executive_presentation
+
+    db = {
+        "meta": {"model_name": "DeepSeek-V4.1", "detected_scale_rule_votes": {"ocp_floor": 576}},
+        "aggregated_profiles": {
+            "bf16|step_0030|layer_all|ffn.experts.gate_up_proj|activation_grad|dgrad": {
+                "identity": {
+                    "precision": "bf16",
+                    "step": 30,
+                    "layer": "all",
+                    "module": "ffn.experts.gate_up_proj",
+                    "operand": "activation_grad",
+                    "consumer_role": "dgrad",
+                },
+                "canonical_shape": [2435, 4608],
+                "global": {
+                    "mean": 0.0,
+                    "std": 3e-6,
+                    "rms": 3e-6,
+                    "absmax": 5.9e-4,
+                    "skewness": -1.8,
+                    "excess_kurtosis": 2196.0,
+                    "exact_zero_ratio": 0.06,
+                    "zero_row_ratio": 0.06,
+                    "neg_ratio": 0.47,
+                    "exp_hist": {"-19": 0.6, "-18": 0.4},
+                },
+                "structure": {"chan_rms_max_over_med": 14.9, "row_rms_max_over_med": 101.0},
+                "mxfp8_axis_neg1": {"sqnr_db": 29.47, "crest_p50_p90_p99_max": [2.2, 3.8, 5.12, 5.5], "zero_flush_rate": 0.00012},
+                "mxfp8_axis_neg2": {"sqnr_db": 29.04, "crest_p50_p90_p99_max": [2.5, 4.1, 5.51, 5.6], "zero_flush_rate": 0.00043},
+                "generative_model": {"q_grid_core": [0.0, 0.25, 0.5, 0.75, 1.0], "global_core_quantiles": [-5e-4, -1e-6, 0.0, 1e-6, 5e-4]},
+                "moe": {"mean_imbalance_max_over_mean": 2.58, "non_mult32_rate": 0.891, "non_mult64_rate": 0.906, "zero_len_rate": 0.084},
+            },
+            "bf16|step_0030|layer_all|ffn.experts.down_proj|activation|forward": {
+                "identity": {
+                    "precision": "bf16",
+                    "step": 30,
+                    "layer": "all",
+                    "module": "ffn.experts.down_proj",
+                    "operand": "activation",
+                    "consumer_role": "forward",
+                },
+                "canonical_shape": [3464, 2304],
+                "global": {
+                    "mean": 0.02,
+                    "std": 0.12,
+                    "rms": 0.122,
+                    "absmax": 8.79,
+                    "skewness": 19.6,
+                    "excess_kurtosis": 10909.0,
+                    "exact_zero_ratio": 0.0,
+                    "zero_row_ratio": 0.0,
+                    "neg_ratio": 0.45,
+                    "exp_hist": {"-4": 0.5, "-3": 0.5},
+                },
+                "structure": {"chan_rms_max_over_med": 17.7, "row_rms_max_over_med": 3.9},
+                "mxfp8_axis_neg1": {"sqnr_db": 29.54, "crest_p50_p90_p99_max": [2.2, 3.8, 5.21, 5.5], "zero_flush_rate": 0.00007},
+                "mxfp8_axis_neg2": {"sqnr_db": 30.34, "crest_p50_p90_p99_max": [2.0, 3.3, 4.64, 5.1], "zero_flush_rate": 0.00004},
+                "generative_model": {"q_grid_core": [0.0, 0.25, 0.5, 0.75, 1.0], "global_core_quantiles": [-1.2, -0.05, 0.01, 0.06, 8.79]},
+                "moe": {"mean_imbalance_max_over_mean": 2.58, "non_mult32_rate": 0.891, "non_mult64_rate": 0.906, "zero_len_rate": 0.084},
+            },
+            "bf16|step_0030|layer_all|ffn.experts.down_proj|weights|forward": {
+                "identity": {
+                    "precision": "bf16",
+                    "step": 30,
+                    "layer": "all",
+                    "module": "ffn.experts.down_proj",
+                    "operand": "weights",
+                    "consumer_role": "forward",
+                },
+                "canonical_shape": [4, 2304, 5120],
+                "global": {"mean": 0.0, "std": 0.022, "rms": 0.022, "absmax": 0.25, "skewness": 0.0, "excess_kurtosis": 0.1},
+                "structure": {"chan_rms_max_over_med": 2.0, "row_rms_max_over_med": 1.3},
+                "mxfp8_axis_neg1": {"sqnr_db": 69.2, "crest_p50_p90_p99_max": [2.0, 2.8, 3.4, 3.9], "zero_flush_rate": 0.0},
+                "mxfp8_axis_neg2": {"sqnr_db": 69.2, "crest_p50_p90_p99_max": [2.0, 2.8, 3.4, 3.9], "zero_flush_rate": 0.0},
+                "fp8_grid_init": {"enabled": True},
+            },
+        },
+        "per_layer_profiles": {
+            "bf16|step_0030|layer_09|rank_0|ffn.experts.gate_up_proj|activation_grad|dgrad": {
+                "identity": {
+                    "precision": "bf16",
+                    "step": 30,
+                    "layer": 9,
+                    "rank": 0,
+                    "module": "ffn.experts.gate_up_proj",
+                    "operand": "activation_grad",
+                    "consumer_role": "dgrad",
+                },
+                "global": {"zero_row_ratio": 0.416},
+            }
+        },
+    }
+    p_path = tmp_path / "profiles.json"
+    p_path.write_text(json.dumps(db), encoding="utf-8")
+
+    # Create a tiny valid 1x1 PNG inside viz_dir/figures (pure stdlib) to verify base64 embedding
+    import base64
+
+    viz_figs = tmp_path / "viz" / "figures"
+    viz_figs.mkdir(parents=True)
+    png_1x1 = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    (viz_figs / "00c_energy_concentration_pareto.png").write_bytes(png_1x1)
+
+    res = export_executive_presentation(
+        profiles_path=str(p_path),
+        out_dir=str(tmp_path / "ppt_out"),
+        viz_dir=str(tmp_path / "viz"),
+        precision="bf16",
+        step=30,
+    )
+    html_file = Path(res["html_path"])
+    assert html_file.is_file()
+    txt = html_file.read_text(encoding="utf-8")
+    assert txt.count('class="slide') == 8
+    assert "data:image/png;base64," in txt
+    assert res["summary"]["top_risks"][0]["min_sqnr"] == 29.04
+    assert res["summary"]["peak_zero_row_pct"] == 41.6
+    assert res["summary"]["moe_non32_pct"] == 89.1
+
