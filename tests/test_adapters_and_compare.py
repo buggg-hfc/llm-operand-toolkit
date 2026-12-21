@@ -419,8 +419,9 @@ def test_executive_ppt_exporter_generates_html_deck(tmp_path: Path) -> None:
     assert res["summary"]["moe_non32_pct"] == 89.1
 
 
-def test_spatial_periodicity_zero_runs_and_persistence() -> None:
+def test_spatial_periodicity_zero_runs_and_persistence(tmp_path: Path) -> None:
     from llm_operand_toolkit.spatial_analyzer import (
+        _write_spatial_gallery,
         compute_cross_slice_persistence,
         detect_column_periodicity,
         jaccard_similarity,
@@ -459,5 +460,17 @@ def test_spatial_periodicity_zero_runs_and_persistence() -> None:
     assert p0["cross_prec_jaccard"] == 0.5
     md = render_spatial_markdown("DeepSeek-V4.1", [], pers)
     assert "跨步 Step" in md
+
+    g_html = _write_spatial_gallery(
+        "DeepSeek-V4.1",
+        str(tmp_path),
+        {
+            "S5": str(tmp_path / "figures" / "S5_architecture_fingerprints_rope_swiglu_residual.png"),
+            "S6": str(tmp_path / "figures" / "S6_forward_vs_backward_mirror_and_token0.png"),
+        },
+    )
+    g_txt = Path(g_html).read_text(encoding="utf-8")
+    assert "S5_architecture_fingerprints_rope_swiglu_residual.png" in g_txt
+    assert "S6_forward_vs_backward_mirror_and_token0.png" in g_txt
 
 

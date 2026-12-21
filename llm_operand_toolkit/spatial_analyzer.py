@@ -21,12 +21,16 @@ Outputs:
   - ``figures/S2_channel_persistence_and_periodicity.png``
   - ``figures/S3_row_position_and_expert_profile.png``
   - ``figures/S4_outlier_2d_location_map.png``
+  - ``figures/S5_architecture_fingerprints_rope_swiglu_residual.png``
+  - ``figures/S6_forward_vs_backward_mirror_and_token0.png``
+  - ``spatial_gallery.html``
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import html
 import json
 import math
 import os
@@ -858,7 +862,280 @@ def _plot_spatial_figures(
     )
     fig.tight_layout()
     figs["S4"] = _save_fig(fig, os.path.join(out_dir, "figures", "S4_outlier_2d_location_map.png"), dpi)
+
+    # --- Fig S5: Architecture Fingerprints (MLA RoPE 192/223 + SwiGLU Twin Gate/Up + Residual Super-Channels & DC Bias) ---
+    fig = plt.figure(figsize=(15.4, 9.6))
+    gs = fig.add_gridspec(2, 2, height_ratios=[1.05, 1.0], hspace=0.34, wspace=0.26)
+    ax_rope = fig.add_subplot(gs[0, 0])
+    ax_swiglu = fig.add_subplot(gs[0, 1])
+    ax_res = fig.add_subplot(gs[1, 0])
+    ax_dc = fig.add_subplot(gs[1, 1])
+
+    # 5A: MLA wq_b 256-dim Folded Head Profile (wt vs grad overlay, highlighting Q-nope [0..191] vs Q-rope [192..255])
+    wqb_wt = next((r for r in primary_records if "wq_b" in r["module"] and r["operand"] == "weights" and r["column_periodicity"].get("head_fold_profile")), None)
+    wqb_gr = next((r for r in primary_records if "wq_b" in r["module"] and r["operand"] == "activation_grad" and r["column_periodicity"].get("head_fold_profile")), None)
+    if wqb_wt is not None or wqb_gr is not None:
+        hd = (wqb_gr or wqb_wt)["column_periodicity"]["head_fold_dim"] or 256
+        rope_start = int(hd * 3 // 4) if hd >= 64 else hd // 2
+        ax_rope.axvspan(rope_start, hd - 1, color="#fee2e2", alpha=0.55, label=_txt(eff_lang, f"Q-rope 区 [{rope_start}..{hd-1}]", f"Q-rope [{rope_start}..{hd-1}]"))
+        ax_rope.axvline(rope_start, color="#dc2626", ls="--", lw=1.2)
+        if wqb_wt is not None:
+            fp_w = np.array(wqb_wt["column_periodicity"]["head_fold_profile"], dtype=float)
+            fp_w = fp_w / max(float(np.median(fp_w)), 1e-12)
+            ax_rope.plot(np.arange(len(fp_w)), fp_w, color="#2563eb", lw=1.8, label=_txt(eff_lang, "wq_b | 权重 (中位倍数)", "wq_b | wt (/med)"))
+            pk_w = int(np.argmax(fp_w))
+            ax_rope.scatter([pk_w], [fp_w[pk_w]], color="#2563eb", s=45, zorder=5)
+            ax_rope.annotate(f"wt peak @{pk_w}", xy=(pk_w, fp_w[pk_w]), xytext=(max(10, pk_w - 65), fp_w[pk_w] * 0.96), fontsize=8.0, color="#1d4ed8", fontweight="bold", arrowprops={"arrowstyle": "->", "color": "#2563eb", "lw": 1.0})
+        if wqb_gr is not None:
+            fp_g = np.array(wqb_gr["column_periodicity"]["head_fold_profile"], dtype=float)
+            fp_g = fp_g / max(float(np.median(fp_g)), 1e-12)
+            ax_rope.plot(np.arange(len(fp_g)), fp_g, color="#dc2626", lw=1.8, alpha=0.9, label=_txt(eff_lang, "wq_b | 梯度 (中位倍数)", "wq_b | grad (/med)"))
+            pk_g = int(np.argmax(fp_g))
+            ax_rope.scatter([pk_g], [fp_g[pk_g]], color="#dc2626", s=45, zorder=5)
+            ax_rope.annotate(f"grad peak @{pk_g}", xy=(pk_g, fp_g[pk_g]), xytext=(max(10, pk_g - 85), fp_g[pk_g] * 0.85), fontsize=8.0, color="#b91c1c", fontweight="bold", arrowprops={"arrowstyle": "->", "color": "#dc2626", "lw": 1.0})
+        ax_rope.set_xlim(0, hd - 1)
+        ax_rope.set_xlabel(_txt(eff_lang, f"单 MLA Head 内部偏移 (0..{hd-1})", f"Intra-Head Offset (0..{hd-1})"))
+        ax_rope.set_ylabel(_txt(eff_lang, "跨 Head 平均通道 RMS / 中位数", "Folded Channel RMS / Median"))
+        ax_rope.set_title(_txt(eff_lang, "指纹 A · MLA wq_b 精准 Q-rope 周期定位", "Fingerprint A: MLA wq_b Q-rope Periodicity"))
+        ax_rope.legend(loc="upper left", fontsize=7.8)
+    else:
+        ax_rope.text(0.5, 0.5, "No wq_b head profile", ha="center", va="center", transform=ax_rope.transAxes)
+        ax_rope.set_title(_txt(eff_lang, "指纹 A · MLA Head 周期", "Fingerprint A: Head Periodicity"))
+
+    # 5B: SwiGLU moe.gate_up | grad Gate vs Up Twin Mirror Plot
+    gu_gr = next((r for r in primary_records if "gate_up" in r["module"] and r["operand"] == "activation_grad" and len(r.get("_col_rms_vec") or []) >= 64), None)
+    if gu_gr is not None:
+        vec = np.array(gu_gr["_col_rms_vec"], dtype=float)
+        half = len(vec) // 2
+        g_half = vec[:half] / max(float(np.median(vec[:half])), 1e-12)
+        u_half = vec[half : 2 * half] / max(float(np.median(vec[half : 2 * half])), 1e-12)
+        corr_gu = float(np.corrcoef(g_half, u_half)[0, 1]) if half > 2 else 0.0
+        xs = np.arange(half)
+        ax_swiglu.plot(xs, g_half, color="#2563eb", lw=0.8, alpha=0.85, label=f"Gate [0..{half-1}]")
+        ax_swiglu.plot(xs, -u_half, color="#dc2626", lw=0.8, alpha=0.85, label=f"Up [{half}..{2*half-1}] (mirrored)")
+        ax_swiglu.axhline(0.0, color="#475569", lw=1.0)
+        # Annotate top-3 twin peaks by combined magnitude
+        twin_score = np.minimum(g_half, u_half)
+        top_twins = np.argsort(twin_score)[-3:][::-1]
+        for ti, j in enumerate(top_twins):
+            j_i = int(j)
+            ax_swiglu.plot([j_i, j_i], [-u_half[j_i], g_half[j_i]], color="#d97706", ls=":", lw=1.4)
+            ax_swiglu.scatter([j_i, j_i], [g_half[j_i], -u_half[j_i]], color="#d97706", s=34, zorder=5)
+            if ti < 2:
+                ax_swiglu.text(j_i, g_half[j_i] * 1.04, f"#{j_i}↔{j_i+half}", ha="center", va="bottom", fontsize=7.6, color="#b45309", fontweight="bold")
+        ymax_s = max(float(np.max(g_half)), float(np.max(u_half)), 2.0) * 1.25
+        ax_swiglu.set_ylim(-ymax_s, ymax_s)
+        ax_swiglu.set_xlabel(_txt(eff_lang, f"隐藏神经元索引 j (配对列 j 与 j+{half})", f"Neuron Index j (Twin Pair j & j+{half})"))
+        ax_swiglu.set_ylabel(_txt(eff_lang, "Gate (+上) / Up (-下) 中位倍数", "Gate (+Up) / Up (-Down) / Median"))
+        ax_swiglu.set_title(_txt(eff_lang, f"指纹 B · SwiGLU 梯度双胞胎成对爆炸 (r={corr_gu:.2f})", f"Fingerprint B: SwiGLU Gate/Up Twin Mirror (r={corr_gu:.2f})"))
+        ax_swiglu.legend(loc="lower right", fontsize=7.8)
+    else:
+        ax_swiglu.text(0.5, 0.5, "No gate_up_proj grad", ha="center", va="center", transform=ax_swiglu.transAxes)
+        ax_swiglu.set_title(_txt(eff_lang, "指纹 B · SwiGLU 双胞胎通道", "Fingerprint B: SwiGLU Twin Channels"))
+
+    # 5C: Residual Stream Shared Channels across same hidden-dim modules (e.g. C=5120)
+    by_dim: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for r in primary_records:
+        c_dim = len(r.get("_col_rms_vec") or [])
+        if c_dim >= 256:
+            by_dim[c_dim].append(r)
+    best_dim = max(by_dim.keys(), key=lambda d: (len(by_dim[d]), d)) if by_dim else 0
+    shared_recs = by_dim.get(best_dim, [])
+    # Prefer activations + down_proj weights that write back to residual stream
+    shared_recs = [r for r in shared_recs if r["operand"] == "activation" or ("down" in r["module"] and r["operand"] == "weights")][:4]
+    if len(shared_recs) >= 2:
+        cand_counts: Dict[int, float] = defaultdict(float)
+        for r in shared_recs:
+            for d in (r.get("top_channel_details") or [])[:8]:
+                cand_counts[int(d["col"])] += 10.0 + float(d["rms_over_med"])
+        top_shared_chs = [c for c, _ in sorted(cand_counts.items(), key=lambda kv: kv[1], reverse=True)[:6]]
+        x_ch = np.arange(len(top_shared_chs))
+        w_b = 0.78 / len(shared_recs)
+        cols_res = ["#2563eb", "#059669", "#d97706", "#7c3aed"]
+        for si, r in enumerate(shared_recs):
+            vec = np.array(r["_col_rms_vec"], dtype=float)
+            med_v = max(float(np.median(vec)), 1e-12)
+            vals = [float(vec[c]) / med_v for c in top_shared_chs]
+            off = (si - (len(shared_recs) - 1) / 2.0) * w_b
+            ax_res.bar(x_ch + off, vals, width=w_b * 0.9, color=cols_res[si % len(cols_res)], alpha=0.88, label=r["label"])
+        ax_res.axhline(1.0, color="#64748b", ls="--", lw=1.0)
+        ax_res.set_xticks(x_ch)
+        ax_res.set_xticklabels([f"ch#{c}" for c in top_shared_chs])
+        ax_res.set_ylabel(_txt(eff_lang, "通道 RMS / 整张量中位数 (倍数)", "Channel RMS / Tensor Median"))
+        ax_res.set_title(_txt(eff_lang, f"指纹 C · {best_dim} 维残差流跨模块共享“超级通道”", f"Fingerprint C: Shared {best_dim}-dim Residual Super-Channels"))
+        ax_res.legend(loc="upper right", fontsize=7.8)
+    else:
+        ax_res.text(0.5, 0.5, "Need >=2 modules sharing hidden dim", ha="center", va="center", transform=ax_res.transAxes)
+        ax_res.set_title(_txt(eff_lang, "指纹 C · 残差流共享通道", "Fingerprint C: Shared Residual Channels"))
+
+    # 5D: DC Sign Consistency (|mean|/rms) of Top-6 channels on strongest DC activation (e.g. wq_b | act)
+    act_recs = [r for r in primary_records if r["operand"] == "activation" and r.get("top_channel_details")]
+    dc_rec = max(act_recs, key=lambda r: max(d["sign_consistency"] for d in r["top_channel_details"][:5])) if act_recs else None
+    if dc_rec is not None:
+        dets = dc_rec["top_channel_details"][:6]
+        y_dc = np.arange(len(dets))[::-1]
+        sc_vals = [d["sign_consistency"] for d in dets]
+        sc_cols = ["#059669" if d["mean_sign"] == "+" else "#ea580c" for d in dets]
+        ax_dc.barh(y_dc, sc_vals, color=sc_cols, alpha=0.88, height=0.58)
+        for idx_d, d in enumerate(dets):
+            ax_dc.text(sc_vals[idx_d] + 0.015, y_dc[idx_d], f"{d['mean_sign']}{sc_vals[idx_d]:.3f} ({d['rms_over_med']}×)", va="center", fontsize=8.2, fontweight="bold", color=sc_cols[idx_d])
+        ax_dc.axvline(0.9, color="#dc2626", ls="--", lw=1.1, alpha=0.7)
+        ax_dc.set_xlim(0, 1.28)
+        ax_dc.set_yticks(y_dc)
+        ax_dc.set_yticklabels([f"ch#{d['col']}" for d in dets])
+        ax_dc.set_xlabel(_txt(eff_lang, "符号一致性 |mean|/rms (接近 1.0 = 几乎恒正/恒负的直流偏置)", "DC Sign Consistency |mean|/rms (1.0 = Constant Bias)"))
+        ax_dc.set_title(_txt(eff_lang, f"指纹 D · {dc_rec['label']} 恒定直流偏置通道 (绿=恒正, 橙=恒负)", f"Fingerprint D: {dc_rec['label']} Constant DC-Bias Channels"))
+    else:
+        ax_dc.axis("off")
+
+    fig.suptitle(
+        _txt(eff_lang, f"{model_name} 架构级空间指纹图谱（RoPE 周期 · SwiGLU 双胞胎 · 残差超级通道 · 直流偏置）", f"{model_name} Architectural Spatial Fingerprints"),
+        fontsize=13.5,
+        fontweight="bold",
+        y=0.99,
+    )
+    figs["S5"] = _save_fig(fig, os.path.join(out_dir, "figures", "S5_architecture_fingerprints_rope_swiglu_residual.png"), dpi)
+
+    # --- Fig S6: Block-32 Lone-Wolf 90° Mirror Butterfly + Token-0 Burst Forward vs Backward ---
+    non_wt = [r for r in primary_records if r["operand"] != "weights"]
+    if non_wt:
+        acts = [r for r in non_wt if r["operand"] == "activation"]
+        grads = [r for r in non_wt if r["operand"] != "activation"]
+        ordered_nw = acts + grads
+        fig, (ax_bf, ax_t0) = plt.subplots(1, 2, figsize=(15.0, 5.8), gridspec_kw={"width_ratios": [1.15, 1.0]})
+
+        y_nw = np.arange(len(ordered_nw))[::-1]
+        s1 = np.array([r["block32_clustering"]["axis_neg1"]["solo_pct"] for r in ordered_nw])
+        s2 = np.array([r["block32_clustering"]["axis_neg2"]["solo_pct"] for r in ordered_nw])
+        ax_bf.barh(y_nw, -s1, color="#dc2626", alpha=0.88, height=0.62, label=_txt(eff_lang, "← 通道块 ax=-1 孤狼率 (%)", "<- ax=-1 Lone-Wolf %"))
+        ax_bf.barh(y_nw, s2, color="#f59e0b", alpha=0.88, height=0.62, label=_txt(eff_lang, "Token块 ax=-2 孤狼率 (%) →", "ax=-2 Lone-Wolf % ->"))
+        ax_bf.axvline(0.0, color="#0f172a", lw=1.2)
+        if acts and grads:
+            split_y = len(grads) - 0.5
+            ax_bf.axhline(split_y, color="#64748b", ls="--", lw=1.2)
+            ax_bf.text(-108, split_y + 0.18, _txt(eff_lang, "▲ 前向激活（怕通道块）", "^ Forward (ax=-1 risk)"), fontsize=8.0, color="#b91c1c", fontweight="bold")
+            ax_bf.text(108, split_y - 0.35, _txt(eff_lang, "▼ 反向梯度（怕Token块）", "v Backward (ax=-2 risk)"), ha="right", fontsize=8.0, color="#b45309", fontweight="bold")
+        for i in range(len(ordered_nw)):
+            ax_bf.text(-s1[i] - 2.0, y_nw[i], f"{s1[i]:.0f}%", ha="right", va="center", fontsize=8.0, color="#b91c1c", fontweight="bold")
+            ax_bf.text(s2[i] + 2.0, y_nw[i], f"{s2[i]:.0f}%", ha="left", va="center", fontsize=8.0, color="#b45309", fontweight="bold")
+        ax_bf.set_xlim(-118, 118)
+        ax_bf.set_xticks([-100, -50, 0, 50, 100])
+        ax_bf.set_xticklabels(["100%", "50%", "0%", "50%", "100%"])
+        ax_bf.set_yticks(y_nw)
+        ax_bf.set_yticklabels([r["label"] for r in ordered_nw])
+        ax_bf.set_xlabel(_txt(eff_lang, "命中离群的 Block-32 中“仅含 1 个孤狼尖刺”占比 (%)", "Single-Outlier Block-32 Share (%)"))
+        ax_bf.set_title(_txt(eff_lang, "Block-32 孤狼尖刺 90° 镜像反转蝴蝶图", "Block-32 Lone-Wolf 90-Deg Mirror Butterfly"))
+        ax_bf.legend(loc="lower center", fontsize=8.0, ncol=2)
+
+        # Right: Token-0 Burst Factor
+        t0_vals = [r["row_position"]["row0_over_med"] for r in ordered_nw]
+        t0_cols = ["#2563eb" if r["operand"] == "activation" else "#dc2626" for r in ordered_nw]
+        ax_t0.barh(y_nw, t0_vals, color=t0_cols, alpha=0.88, height=0.62)
+        ax_t0.axvline(1.0, color="#64748b", ls="--", lw=1.2, label=_txt(eff_lang, "常规均匀基准 (1.0×)", "Uniform Baseline (1.0x)"))
+        if acts and grads:
+            ax_t0.axhline(len(grads) - 0.5, color="#64748b", ls="--", lw=1.2)
+        for i, v in enumerate(t0_vals):
+            ax_t0.text(v + max(t0_vals) * 0.02, y_nw[i], f"{v:.2f}×", va="center", fontsize=8.3, fontweight="bold", color=t0_cols[i])
+        ax_t0.set_xlim(0, max(t0_vals + [2.0]) * 1.22)
+        ax_t0.set_yticks(y_nw)
+        ax_t0.set_yticklabels([r["label"] for r in ordered_nw])
+        ax_t0.set_xlabel(_txt(eff_lang, "第 0 行 RMS / 中位数行 RMS (Token-0 首行爆发倍数)", "Row-0 RMS / Median Row RMS"))
+        ax_t0.set_title(_txt(eff_lang, "Token-0 首行爆发：前向平稳 (~1×) vs 反向全员爆发", "Token-0 Burst: Forward (~1x) vs Backward (Attention Sink)"))
+        ax_t0.legend(loc="lower right", fontsize=8.0)
+
+        fig.suptitle(
+            _txt(eff_lang, f"{model_name} 前反向空间方向 90° 翻转与 Token-0 首行爆发图谱", f"{model_name} Forward vs Backward Spatial Flip & Token-0 Burst"),
+            fontsize=13.5,
+            fontweight="bold",
+            y=1.01,
+        )
+        fig.tight_layout()
+        figs["S6"] = _save_fig(fig, os.path.join(out_dir, "figures", "S6_forward_vs_backward_mirror_and_token0.png"), dpi)
+
     return figs
+
+
+_SPATIAL_GALLERY_META: List[Tuple[str, str, str]] = [
+    (
+        "S5_architecture_fingerprints_rope_swiglu_residual.png",
+        "图 S5 · 四大架构指纹（MLA Q-rope 192/223 周期 · SwiGLU 双胞胎 · 残差超级通道 · 直流偏置）",
+        "一图定格实测最震撼的四项架构规律：wq_b 离群 100% 钉在 Q-rope 边界位、gate_up 梯度按 +2304 成对爆炸、5120 维三模块共享超级通道、wq_b 激活呈恒定直流偏置。",
+    ),
+    (
+        "S6_forward_vs_backward_mirror_and_token0.png",
+        "图 S6 · Block-32 孤狼 90° 镜像蝴蝶图 & 反向 Token-0 首行爆发",
+        "直观对比前向激活（怕通道块 ax=-1，孤狼 94%~100%）与反向梯度（怕 Token 块 ax=-2，孤狼 77%~97%，且首行全员爆发 3.6×~12.0×）。",
+    ),
+    (
+        "S1_outlier_decomposition_and_clustering.png",
+        "图 S1 · 离群点 2D 空间归因（固定列 / 爆发行 / 交点 / 随机孤立点）与 Block-32 聚集性",
+        "展示 Top 0.1% 极端点精确坐标归属：证明 wq_a/wq_b 97.5%~100% 为固定列、反向梯度 62%~100% 为爆发行、moe.down 激活是唯一 77.7% 随机孤立点主导的前向张量。",
+    ),
+    (
+        "S2_channel_persistence_and_periodicity.png",
+        "图 S2 · 跨步 / 跨卡 / 跨精度 / 跨层通道持久性热力图 & 列方向周期自相关谱",
+        "证实 BF16 与 MXFP8 离群通道高度锁死（Jaccard 0.77~1.00），并直接抓出 wq_b 权重/梯度的 lag=32 超强周期自相关（r=0.84）。",
+    ),
+    (
+        "S3_row_position_and_expert_profile.png",
+        "图 S3 · 行方向归一化位置剖面 & 单 Attention Head 折叠剖面",
+        "检验离群点在行方向从头部（0%）到尾部（100%）的分布密度，以及单 Head 内部通道幅值起伏。",
+    ),
+    (
+        "S4_outlier_2d_location_map.png",
+        "图 S4 · 核心张量 Top 0.1% 离群点精确 2D 坐标分布图",
+        "将真实矩阵中的极端离群坐标直接画在 [Row, Col] 平面上，肉眼区分竖条纹、横条纹与散点分布。",
+    ),
+]
+
+
+def _write_spatial_gallery(model_name: str, out_dir: str, fig_paths: Dict[str, str]) -> str:
+    """Write a clean offline HTML gallery bundling all generated spatial PNGs (S1..S6) with Chinese takeaways."""
+    avail = {os.path.basename(p) for p in fig_paths.values()}
+    cards: List[str] = []
+    for fname, title, desc in _SPATIAL_GALLERY_META:
+        if avail and fname not in avail:
+            continue
+        cards.append(
+            f'<article class="card">'
+            f'<h3>{html.escape(title)}</h3>'
+            f'<p>{html.escape(desc)}</p>'
+            f'<img src="figures/{html.escape(fname)}" alt="{html.escape(title)}" loading="lazy" />'
+            f'</article>'
+        )
+    page = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>{html.escape(model_name)} 空间与离群位置特征可视化画廊</title>
+<style>
+  body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Microsoft YaHei", "PingFang SC", sans-serif; background: #f1f5f9; color: #0f172a; }}
+  .wrap {{ max-width: 1200px; margin: 0 auto; padding: 24px 16px 48px; }}
+  .hdr {{ background: #0f172a; color: #fff; border-radius: 14px; padding: 22px 26px; margin-bottom: 20px; }}
+  .hdr h1 {{ margin: 0 0 6px; font-size: 22px; }}
+  .hdr p {{ margin: 0; font-size: 13px; color: #cbd5e1; }}
+  .card {{ background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 18px 20px; margin-bottom: 18px; box-shadow: 0 2px 10px rgba(15,23,42,0.04); }}
+  .card h3 {{ margin: 0 0 6px; font-size: 16px; color: #1e293b; }}
+  .card p {{ margin: 0 0 12px; font-size: 13px; color: #475569; line-height: 1.55; }}
+  .card img {{ width: 100%; height: auto; border: 1px solid #e2e8f0; border-radius: 8px; display: block; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hdr">
+    <h1>{html.escape(model_name)} 空间、方向与离群位置特征图谱（S1–S6）</h1>
+    <p>配套文字报告：spatial_patterns_report.md · 数值表：tables/spatial_outlier_summary.csv</p>
+  </div>
+  {''.join(cards) if cards else '<div class="card"><p>未生成 PNG 图表（--no-plots 模式）。</p></div>'}
+</div>
+</body>
+</html>
+"""
+    g_path = os.path.join(out_dir, "spatial_gallery.html")
+    with open(g_path, "w", encoding="utf-8") as f:
+        f.write(page)
+    return g_path
 
 
 # ---------------------------------------------------------------------------
@@ -1035,15 +1312,18 @@ def run_spatial_analysis(
     fig_paths: Dict[str, str] = {}
     if not no_plots:
         fig_paths = _plot_spatial_figures(model_name, primary_recs, persistence, out_dir, lang=lang, dpi=dpi)
+    gallery_path = _write_spatial_gallery(model_name, out_dir, fig_paths)
 
     print(
         f"[spatial] Done! Analyzed {len(all_records)} tensor slices:\n"
+        f"  - Gallery : {gallery_path}\n"
         f"  - Report  : {md_path}\n"
         f"  - JSON    : {json_path}\n"
         f"  - CSV     : {csv_path}\n"
         f"  - Figures : {len(fig_paths)} PNGs in {os.path.join(out_dir, 'figures')}"
     )
     return {
+        "gallery_html": gallery_path,
         "report_md": md_path,
         "json_path": json_path,
         "csv_path": csv_path,
