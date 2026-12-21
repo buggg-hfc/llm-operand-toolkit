@@ -181,3 +181,66 @@ def test_extract_from_lfs_pointer_resolution(tmp_path: Path) -> None:
 
     resolved = resolve_part_files(str(repo), "ds", "bf16")
     assert resolved == [(str(obj), len(payload))]
+
+
+def test_visualizer_tables_ccdf_and_gallery(tmp_path: Path) -> None:
+    from llm_operand_toolkit.visualizer import (
+        collect_moe_routing_stats,
+        compute_empirical_tail_ccdf,
+        generate_visualization_suite,
+    )
+
+    def _entry(step: int, layer: str | int, mod: str, op: str, rms: float, kurt: float, skew: float, sqnr1: float, sqnr2: float, moe=None):
+        return {
+            "canonical_shape": [512, 2304],
+            "identity": {"precision": "bf16", "step": step, "layer": layer, "rank": 0, "module": mod, "operand": op, "consumer_role": "forward"},
+            "global": {
+                "mean": 0.0, "std": rms, "rms": rms, "min": -rms * 5.0, "max": rms * 40.0, "absmax": rms * 40.0,
+                "skewness": skew, "excess_kurtosis": kurt, "exact_zero_ratio": 0.0, "zero_row_ratio": 0.05 if op == "activation_grad" else 0.0,
+                "zero_col_ratio": 0.0, "outlier_6sigma_ratio": 0.002, "exp_span": [-10, 3], "exp_hist": {"-4": 0.5, "-3": 0.5},
+            },
+            "structure": {"chan_absmax_max_over_med": 17.7, "chan_rms_max_over_med": 4.2, "row_rms_max_over_med": 3.9, "row0_scale_ratio": 1.1},
+            "mxfp8_axis_neg1": {"sqnr_db": sqnr1, "crest_p50_p90_p99_max": [2.2, 3.1, 5.2, 5.6], "intra_dr_bits_p50_p90_p99_max": [3.0, 5.0, 8.0, 12.0], "zero_flush_rate": 0.0001, "clipped_rate": 0.007, "e8m0_span": [110, 122], "e8m0_hist": {"115": 0.6, "116": 0.4}},
+            "mxfp8_axis_neg2": {"sqnr_db": sqnr2, "crest_p50_p90_p99_max": [2.1, 3.0, 4.6, 5.3], "intra_dr_bits_p50_p90_p99_max": [3.0, 5.0, 7.0, 11.0], "zero_flush_rate": 0.0001, "clipped_rate": 0.008, "e8m0_span": [110, 122], "e8m0_hist": {"115": 0.5, "116": 0.5}},
+            "fp8_grid_init": {"enabled": op == "weights", "moved_ratio": 0.125 if op == "weights" else 1.0},
+            "moe": moe,
+            "generative_model": {
+                "q_grid_core": [0.0, 0.001, 0.1, 0.5, 0.9, 0.999, 1.0],
+                "global_core_quantiles": [-rms * 5.0, -rms * 3.0, -rms, 0.0, rms, rms * 15.0, rms * 40.0],
+            },
+        }
+
+    moe_agg = {"num_groups": 4, "mean_imbalance_max_over_mean": 2.58, "mean_capacity_tail": 12.0, "non_mult32_rate": 0.891, "non_mult64_rate": 0.906, "zero_len_rate": 0.084, "pooled_group_lengths_quantiles": [0, 31, 120, 400]}
+    moe_pl = {"num_groups": 4, "group_lengths": [0, 31, 127, 410], "imbalance_max_over_mean": 2.88, "capacity_tail": 12}
+
+    db = {
+        "model_name": "DeepSeek-V4.1",
+        "aggregated_profiles": {
+            "bf16|step_0030|layer_all|ffn.experts.down_proj|activation|forward": _entry(30, "all", "ffn.experts.down_proj", "activation", 0.122, 10909.0, 19.6, 29.54, 30.34, moe=moe_agg),
+            "bf16|step_0030|layer_all|attn.wq_b|activation_grad|forward": _entry(30, "all", "attn.wq_b", "activation_grad", 1e-6, 2058.0, -0.67, 30.43, 29.65),
+            "bf16|step_0030|layer_all|ffn.experts.down_proj|weights|forward": _entry(30, "all", "ffn.experts.down_proj", "weights", 0.022, 0.1, 0.0, 69.2, 69.2),
+        },
+        "per_layer_profiles": {
+            "bf16|step_0030|layer_00|ffn.experts.down_proj|activation|forward": _entry(30, 0, "ffn.experts.down_proj", "activation", 0.12, 9500.0, 18.0, 29.6, 30.3, moe=moe_pl),
+            "bf16|step_0030|layer_01|ffn.experts.down_proj|activation|forward": _entry(30, 1, "ffn.experts.down_proj", "activation", 0.13, 11200.0, 20.1, 29.4, 30.2, moe=moe_pl),
+        },
+    }
+    p_path = tmp_path / "profiles.json"
+    p_path.write_text(json.dumps(db), encoding="utf-8")
+
+    ccdf = compute_empirical_tail_ccdf(db["aggregated_profiles"]["bf16|step_0030|layer_all|ffn.experts.down_proj|activation|forward"])
+    assert len(ccdf["t"]) == 80
+    assert ccdf["pos_tail"][-1] >= 0.0
+
+    moe_s = collect_moe_routing_stats(db, "bf16")
+    assert len(moe_s["by_step"]) == 1
+    assert len(moe_s["all_lengths"]) == 8
+
+    res = generate_visualization_suite(str(p_path), str(tmp_path / "viz"), precision="bf16", step=30, tables_only=True)
+    assert Path(res["notes_md"]).is_file()
+    assert Path(res["gallery_html"]).is_file()
+    assert Path(res["tables"]["summary"]).is_file()
+    assert Path(res["tables"]["layerwise"]).is_file()
+    assert Path(res["tables"]["moe"]).is_file()
+    assert Path(res["tables"]["risk_ranking"]).is_file()
+    assert "DeepSeek-V4.1" in Path(res["notes_md"]).read_text(encoding="utf-8")

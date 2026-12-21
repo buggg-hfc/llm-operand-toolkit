@@ -8,8 +8,9 @@ from typing import Any
 from .adapters import CtlabManifestAdapter, DeepSeekV41Adapter, GenericDirAdapter, detect_adapter
 from .comparator import compare_profile_dbs, write_comparison_outputs
 from .presets import BASE_DISTRIBUTIONS, PRESETS, get_preset, list_presets
+from .visualizer import export_numeric_tables, generate_visualization_suite
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 _LAZY_EXPORTS = {
     "OperandGenerator": (".generator", "OperandGenerator"),
@@ -26,7 +27,10 @@ _LAZY_EXPORTS = {
     "eval_mxfp8_axis_metrics": (".metrics", "eval_mxfp8_axis_metrics"),
     "expand_ascend_e8m0_scale": (".metrics", "expand_ascend_e8m0_scale"),
     "fast_quantiles": (".metrics", "fast_quantiles"),
+    "normalize_device": (".metrics", "normalize_device"),
     "pack_ascend_mxfp8": (".metrics", "pack_ascend_mxfp8"),
+    "safe_rms": (".metrics", "safe_rms"),
+    "safe_sqnr_metrics": (".metrics", "safe_sqnr_metrics"),
     "sample_empirical_cdf": (".metrics", "sample_empirical_cdf"),
     "wasserstein_1d": (".metrics", "wasserstein_1d"),
 }
@@ -58,13 +62,18 @@ __all__ = [
     "eval_bf16_metrics",
     "eval_mxfp8_axis_metrics",
     "expand_ascend_e8m0_scale",
+    "export_numeric_tables",
     "fast_quantiles",
+    "generate_visualization_suite",
     "get_preset",
     "inject_outliers",
     "list_presets",
+    "normalize_device",
     "pack_ascend_mxfp8",
     "parse_shape",
     "run_batch_config",
+    "safe_rms",
+    "safe_sqnr_metrics",
     "sample_empirical_cdf",
     "wasserstein_1d",
     "write_comparison_outputs",
