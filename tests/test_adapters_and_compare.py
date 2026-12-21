@@ -475,7 +475,7 @@ def test_spatial_periodicity_zero_runs_and_persistence(tmp_path: Path) -> None:
 
 
 def test_plot_3d_interactive_html_and_hero_selection(tmp_path: Path) -> None:
-    from llm_operand_toolkit.plot_3d import _select_hero_four, build_interactive_3d_html
+    from llm_operand_toolkit.plot_3d import _select_hero_four, build_interactive_3d_html, smooth_grid_2d
 
     sample_grid = [[0.1, 0.2, 1.5], [0.1, 0.2, 1.4]]
     items = [
@@ -489,8 +489,21 @@ def test_plot_3d_interactive_html_and_hero_selection(tmp_path: Path) -> None:
     out_html = build_interactive_3d_html("DeepSeek-V4.1", hero, str(tmp_path / "3d.html"))
     txt = Path(out_html).read_text(encoding="utf-8")
     assert "3D 离群值立体直方图" in txt
+    assert "开启高斯平滑" in txt
     assert "wq_a_act" in txt
     assert "5120" in txt
+
+    # Verify smooth_grid_2d preserves constants and softens sharp spikes
+    const_g = [[2.5, 2.5, 2.5], [2.5, 2.5, 2.5], [2.5, 2.5, 2.5]]
+    sm_c = smooth_grid_2d(const_g, upsample=2, sigma=1.2)
+    assert len(sm_c) == 5 and len(sm_c[0]) == 5
+    assert all(abs(v - 2.5) < 1e-9 for row in sm_c for v in row)
+
+    spiky_g = [[0.0] * 5 for _ in range(5)]
+    spiky_g[2][2] = 10.0
+    sm_s = smooth_grid_2d(spiky_g, upsample=2, sigma=1.2)
+    assert sm_s[4][4] < 10.0 and sm_s[4][4] > sm_s[0][0] > 0.0
+
 
 
 

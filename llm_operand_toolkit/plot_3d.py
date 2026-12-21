@@ -117,6 +117,87 @@ def max_abs_pool_2d_torch(
 
 
 # ---------------------------------------------------------------------------
+# Pure-Python 2D Bilinear Upsampling + Separable Gaussian Smoothing (Zero scipy)
+# ---------------------------------------------------------------------------
+
+
+def smooth_grid_2d(
+    grid: Sequence[Sequence[float]],
+    upsample: int = 2,
+    sigma: float = 1.2,
+) -> List[List[float]]:
+    """Bilinearly upsample a 2D magnitude grid and apply separable 2D Gaussian smoothing (zero scipy dependency)."""
+    h = len(grid)
+    w = len(grid[0]) if h > 0 else 0
+    if h == 0 or w == 0:
+        return []
+
+    # Step 1: Bilinear upsample for crisp, fluid 3D contours
+    up = max(1, int(upsample))
+    if up > 1 and h >= 2 and w >= 2:
+        hu = (h - 1) * up + 1
+        wu = (w - 1) * up + 1
+        up_grid: List[List[float]] = [[0.0] * wu for _ in range(hu)]
+        for i in range(hu):
+            fy = i / up
+            y0 = min(int(fy), h - 2)
+            dy = fy - y0
+            row0, row1 = grid[y0], grid[y0 + 1]
+            out_r = up_grid[i]
+            for j in range(wu):
+                fx = j / up
+                x0 = min(int(fx), w - 2)
+                dx = fx - x0
+                v0 = row0[x0] * (1.0 - dx) + row0[x0 + 1] * dx
+                v1 = row1[x0] * (1.0 - dx) + row1[x0 + 1] * dx
+                out_r[j] = v0 * (1.0 - dy) + v1 * dy
+    else:
+        up_grid = [[float(v) for v in row] for row in grid]
+        hu, wu = h, w
+
+    if sigma <= 1e-6:
+        return up_grid
+
+    # Step 2: 1D normalized Gaussian kernel (radius = ceil(3 * sigma))
+    rad = max(1, int(math.ceil(3.0 * sigma)))
+    kern = [math.exp(-0.5 * (d / sigma) ** 2) for d in range(-rad, rad + 1)]
+    k_sum = sum(kern)
+    kern = [k / k_sum for k in kern]
+
+    # Step 3: Horizontal pass (clamped borders)
+    tmp: List[List[float]] = [[0.0] * wu for _ in range(hu)]
+    for i in range(hu):
+        src = up_grid[i]
+        dst = tmp[i]
+        for j in range(wu):
+            acc = 0.0
+            for d_idx, kw in enumerate(kern):
+                jj = j + d_idx - rad
+                if jj < 0:
+                    jj = 0
+                elif jj >= wu:
+                    jj = wu - 1
+                acc += src[jj] * kw
+            dst[j] = acc
+
+    # Step 4: Vertical pass (clamped borders)
+    out: List[List[float]] = [[0.0] * wu for _ in range(hu)]
+    for i in range(hu):
+        dst = out[i]
+        for j in range(wu):
+            acc = 0.0
+            for d_idx, kw in enumerate(kern):
+                ii = i + d_idx - rad
+                if ii < 0:
+                    ii = 0
+                elif ii >= hu:
+                    ii = hu - 1
+                acc += tmp[ii][j] * kw
+            dst[j] = acc
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Pure-Python Offline Interactive 3D Bar Histogram HTML Builder (Zero deps)
 # ---------------------------------------------------------------------------
 
@@ -183,6 +264,7 @@ def build_interactive_3d_html(
       <button class="btn" id="b-top">俯视平面</button>
       <button class="btn" id="b-col">正看特征列</button>
       <button class="btn" id="b-row">正看词行</button>
+      <button class="btn" id="b-smooth">开启高斯平滑</button>
       <button class="btn" id="b-log">切换对数高度</button>
     </div>
   </div>
@@ -215,9 +297,42 @@ def build_interactive_3d_html(
   const metaEl = document.getElementById('meta-bar');
   const zSlider = document.getElementById('z-scale');
   const logBtn = document.getElementById('b-log');
+  const smoothBtn = document.getElementById('b-smooth');
 
-  let idx = 0, yaw = -0.68, pitch = 0.54, zScale = 1.05, useLog = false;
+  let idx = 0, yaw = -0.68, pitch = 0.54, zScale = 1.05, useLog = false, useSmooth = false;
   let dragging = false, lx = 0, ly = 0;
+
+  function gaussianSmooth2D(g, sigma) {{
+    const H = g.length, W = g[0].length;
+    const rad = Math.max(1, Math.ceil(3 * sigma));
+    const kern = [];
+    let ks = 0;
+    for (let d = -rad; d <= rad; d++) {{ const v = Math.exp(-0.5 * (d / sigma) ** 2); kern.push(v); ks += v; }}
+    for (let k = 0; k < kern.length; k++) kern[k] /= ks;
+    const tmp = Array.from({{ length: H }}, () => Array(W).fill(0));
+    for (let i = 0; i < H; i++) {{
+      for (let j = 0; j < W; j++) {{
+        let s = 0;
+        for (let k = 0; k < kern.length; k++) {{
+          const jj = Math.max(0, Math.min(W - 1, j + k - rad));
+          s += g[i][jj] * kern[k];
+        }}
+        tmp[i][j] = s;
+      }}
+    }}
+    const out = Array.from({{ length: H }}, () => Array(W).fill(0));
+    for (let i = 0; i < H; i++) {{
+      for (let j = 0; j < W; j++) {{
+        let s = 0;
+        for (let k = 0; k < kern.length; k++) {{
+          const ii = Math.max(0, Math.min(H - 1, i + k - rad));
+          s += tmp[ii][j] * kern[k];
+        }}
+        out[i][j] = s;
+      }}
+    }}
+    return out;
+  }}
 
   ITEMS.forEach((it, i) => {{
     const b = document.createElement('button');
@@ -238,7 +353,7 @@ def build_interactive_3d_html(
       '<span>最大绝对值 AbsMax：<strong>' + it.absmax.toExponential(2) + '</strong></span>' +
       '<span>典型幅值 RMS：<strong>' + it.rms.toExponential(2) + '</strong></span>' +
       '<span>峰值 / RMS：<strong>' + ratio + '×</strong></span>' +
-      '<span>显示模式：<strong>' + (useLog ? '对数高度 log(1 + |X|/RMS)' : '真实线性高度 |X|') + '</strong></span>';
+      '<span>显示模式：<strong>' + (useLog ? '对数高度' : '真实线性高度') + (useSmooth ? ' + 高斯平滑' : '（原始尖峰）') + '</strong></span>';
   }}
 
   function heightColor(t, shade) {{
@@ -269,7 +384,7 @@ def build_interactive_3d_html(
 
   function draw() {{
     const it = ITEMS[idx];
-    const grid = it.grid;
+    const grid = useSmooth ? gaussianSmooth2D(it.grid, 1.0) : it.grid;
     const NY = grid.length, NX = grid[0].length;
     const dpr = window.devicePixelRatio || 1;
     const rect = cv.getBoundingClientRect();
@@ -338,6 +453,7 @@ def build_interactive_3d_html(
   document.getElementById('b-top').onclick = () => {{ yaw = 0.0; pitch = 1.48; draw(); }};
   document.getElementById('b-col').onclick = () => {{ yaw = 0.0; pitch = 0.22; draw(); }};
   document.getElementById('b-row').onclick = () => {{ yaw = -1.55; pitch = 0.22; draw(); }};
+  smoothBtn.onclick = () => {{ useSmooth = !useSmooth; smoothBtn.classList.toggle('active', useSmooth); smoothBtn.textContent = useSmooth ? '关闭高斯平滑' : '开启高斯平滑'; syncTabs(); draw(); }};
   logBtn.onclick = () => {{ useLog = !useLog; logBtn.classList.toggle('active', useLog); syncTabs(); draw(); }};
   zSlider.oninput = () => {{ zScale = parseFloat(zSlider.value); draw(); }};
 
@@ -442,6 +558,43 @@ def _draw_surface3d_on_axis(ax: Any, grid: List[List[float]], shape: Tuple[int, 
     )
 
 
+def _draw_smooth_surface3d_on_axis(
+    ax: Any,
+    grid: List[List[float]],
+    shape: Tuple[int, int],
+    cmap: Any,
+    upsample: int = 2,
+    sigma: float = 1.2,
+    show_floor_contour: bool = True,
+) -> None:
+    """Draw a silky bilinear-upsampled + Gaussian-smoothed 3D surface with optional floor contour projection."""
+    import numpy as np
+
+    sm = smooth_grid_2d(grid, upsample=upsample, sigma=sigma)
+    arr = np.array(sm, dtype=float)
+    h, w = arr.shape
+    m, c = shape
+    X, Y = np.meshgrid(np.linspace(0, c, w), np.linspace(0, m, h))
+    vmin, vmax = float(arr.min()), float(arr.max())
+
+    ax.plot_surface(
+        X,
+        Y,
+        arr,
+        cmap=cmap,
+        rstride=1,
+        cstride=1,
+        linewidth=0.0,
+        antialiased=True,
+        shade=True,
+        alpha=0.94,
+    )
+    if show_floor_contour and vmax > vmin + 1e-12:
+        ax.contourf(X, Y, arr, zdir="z", offset=0.0, levels=12, cmap=cmap, alpha=0.35)
+    if vmax > 0.0:
+        ax.set_zlim(0.0, vmax * 1.08)
+
+
 def _select_hero_four(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Pick the 4 most contrasting spatial archetypes for the 4-panel comparison figure."""
     wanted = [
@@ -480,13 +633,14 @@ def generate_3d_outlier_visuals(
     device: str = "cuda",
     bar_grid: Tuple[int, int] = (24, 34),
     surf_grid: Tuple[int, int] = (56, 76),
+    smooth_sigma: float = 1.2,
     elev: float = 28.0,
     azim: float = -52.0,
     lang: str = "auto",
     dpi: int = 300,
     no_png: bool = False,
 ) -> Dict[str, Any]:
-    """Load real dump tensors and generate 3D bar histograms, 3D surface plots, and an offline interactive 3D HTML viewer."""
+    """Load real dump tensors and generate 3D bar histograms, raw & smoothed 3D surface plots, and an offline interactive 3D HTML viewer."""
     from .metrics import normalize_device
 
     dev = normalize_device(device)
@@ -576,7 +730,7 @@ def generate_3d_outlier_visuals(
         fig.tight_layout(rect=[0, 0, 1, 0.95])
         png_paths["bar_4panel"] = _save_fig(fig, os.path.join(out_dir, "3d_bar_4panel_comparison.png"), dpi)
 
-        # 2. 4-panel 3D Fine Surface Landscape (SmoothQuant style)
+        # 2. 4-panel Raw 3D Fine Surface Landscape
         fig = plt.figure(figsize=(16.5, 11.4))
         for i, it in enumerate(hero4):
             ax = fig.add_subplot(2, 2, i + 1, projection="3d")
@@ -584,7 +738,7 @@ def generate_3d_outlier_visuals(
             sub_t = f"{it['title']}\n[{it['shape'][0]}×{it['shape'][1]}]  AbsMax={it['absmax']:.2e} ({it['absmax']/max(it['rms'],1e-12):.1f}× RMS)"
             _style_3d_axis(ax, it["shape"], it["operand"], sub_t, eff_lang, elev=elev, azim=azim)
         fig.suptitle(
-            _txt(eff_lang, f"{model_name} 真实张量 3D 离群值山峰曲面图（{step} · {layer}）", f"{model_name} Real Tensor 3D Magnitude Surfaces ({step} · {layer})"),
+            _txt(eff_lang, f"{model_name} 真实张量 3D 离群值原始曲面图（{step} · {layer}）", f"{model_name} Real Tensor Raw 3D Surfaces ({step} · {layer})"),
             fontsize=14.5,
             fontweight="bold",
             y=0.98,
@@ -592,9 +746,63 @@ def generate_3d_outlier_visuals(
         fig.tight_layout(rect=[0, 0, 1, 0.95])
         png_paths["surface_4panel"] = _save_fig(fig, os.path.join(out_dir, "3d_surface_4panel_comparison.png"), dpi)
 
-        # 3. Individual large hero 3D bar charts for up to 8 key tensors
+        # 3. 4-panel Smoothed 3D Terrain Surface + Floor Contour Projection (Presentation-grade!)
+        fig = plt.figure(figsize=(16.5, 11.4))
+        for i, it in enumerate(hero4):
+            ax = fig.add_subplot(2, 2, i + 1, projection="3d")
+            _draw_smooth_surface3d_on_axis(ax, it["surf_grid"], it["shape"], cmap, upsample=2, sigma=smooth_sigma, show_floor_contour=True)
+            sub_t = f"{it['title']}\n[{it['shape'][0]}×{it['shape'][1]}]  平滑曲面 + 底面等高线 (σ={smooth_sigma})"
+            _style_3d_axis(ax, it["shape"], it["operand"], sub_t, eff_lang, elev=elev, azim=azim)
+        fig.suptitle(
+            _txt(eff_lang, f"{model_name} 真实张量 3D 平滑山峰地形图 + 底面等高线（{step} · {layer}）", f"{model_name} Smoothed 3D Terrain Surfaces + Floor Contours ({step} · {layer})"),
+            fontsize=14.5,
+            fontweight="bold",
+            y=0.98,
+        )
+        fig.tight_layout(rect=[0, 0, 1, 0.95])
+        png_paths["smooth_surface_4panel"] = _save_fig(fig, os.path.join(out_dir, "3d_smooth_surface_4panel_comparison.png"), dpi)
+
+        # 4. Raw vs Smoothed Side-by-Side Comparison on Top-2 contrasting tensors (Forward wall + MoE spike or Grad wall)
+        pair2 = hero4[:2]
+        if len(pair2) >= 1:
+            fig = plt.figure(figsize=(16.0, 5.6 * len(pair2)))
+            for row_i, it in enumerate(pair2):
+                ax_l = fig.add_subplot(len(pair2), 2, row_i * 2 + 1, projection="3d")
+                _draw_surface3d_on_axis(ax_l, it["surf_grid"], it["shape"], cmap)
+                _style_3d_axis(
+                    ax_l,
+                    it["shape"],
+                    it["operand"],
+                    _txt(eff_lang, f"原始细节：{it['title']}", f"Raw: {it['title']}"),
+                    eff_lang,
+                    elev=elev,
+                    azim=azim,
+                )
+                ax_r = fig.add_subplot(len(pair2), 2, row_i * 2 + 2, projection="3d")
+                _draw_smooth_surface3d_on_axis(ax_r, it["surf_grid"], it["shape"], cmap, upsample=2, sigma=smooth_sigma, show_floor_contour=True)
+                _style_3d_axis(
+                    ax_r,
+                    it["shape"],
+                    it["operand"],
+                    _txt(eff_lang, f"平滑地形 + 等高线 (σ={smooth_sigma})：{it['title']}", f"Smoothed (σ={smooth_sigma}): {it['title']}"),
+                    eff_lang,
+                    elev=elev,
+                    azim=azim,
+                )
+            fig.suptitle(
+                _txt(eff_lang, f"{model_name} 原始 3D 曲面 vs 高斯平滑地形图对照（{step} · {layer}）", f"{model_name} Raw vs Smoothed 3D Surface Comparison"),
+                fontsize=14.0,
+                fontweight="bold",
+                y=0.99,
+            )
+            fig.tight_layout(rect=[0, 0, 1, 0.96])
+            png_paths["raw_vs_smooth"] = _save_fig(fig, os.path.join(out_dir, "3d_raw_vs_smooth_comparison.png"), dpi)
+
+        # 5. Individual large hero 3D bar & smooth surface charts for up to 8 key tensors
         indiv_dir = os.path.join(out_dir, "individual")
+        indiv_sm_dir = os.path.join(out_dir, "individual_smooth")
         os.makedirs(indiv_dir, exist_ok=True)
+        os.makedirs(indiv_sm_dir, exist_ok=True)
         for it in items[:8]:
             fig = plt.figure(figsize=(10.5, 7.6))
             ax = fig.add_subplot(1, 1, 1, projection="3d")
@@ -604,12 +812,22 @@ def generate_3d_outlier_visuals(
             fig.tight_layout()
             png_paths[it["slug"]] = _save_fig(fig, os.path.join(indiv_dir, f"3d_bar_{it['slug']}.png"), dpi)
 
+            fig_s = plt.figure(figsize=(10.5, 7.6))
+            ax_s = fig_s.add_subplot(1, 1, 1, projection="3d")
+            _draw_smooth_surface3d_on_axis(ax_s, it["surf_grid"], it["shape"], cmap, upsample=2, sigma=smooth_sigma, show_floor_contour=True)
+            sub_ts = f"{model_name} · {it['title']}（平滑地形 + 底面等高线, σ={smooth_sigma}）\n形状={it['shape'][0]}×{it['shape'][1]}  |  原始 AbsMax={it['absmax']:.2e}  |  峰值/RMS={it['absmax']/max(it['rms'],1e-12):.1f}×"
+            _style_3d_axis(ax_s, it["shape"], it["operand"], sub_ts, eff_lang, elev=elev, azim=azim)
+            fig_s.tight_layout()
+            png_paths[f"{it['slug']}_smooth"] = _save_fig(fig_s, os.path.join(indiv_sm_dir, f"3d_smooth_{it['slug']}.png"), dpi)
+
     print(
         f"[3d] Done! Generated {len(png_paths)} 3D PNGs + interactive rotatable HTML:\n"
-        f"  - Interactive 3D HTML : {html_path}\n"
-        f"  - 4-Panel 3D Bars     : {png_paths.get('bar_4panel', 'skipped')}\n"
-        f"  - 4-Panel 3D Surface  : {png_paths.get('surface_4panel', 'skipped')}\n"
-        f"  - Individual 3D Bars  : {os.path.join(out_dir, 'individual')}"
+        f"  - Interactive 3D HTML       : {html_path}\n"
+        f"  - 4-Panel 3D Bars           : {png_paths.get('bar_4panel', 'skipped')}\n"
+        f"  - 4-Panel Raw 3D Surface    : {png_paths.get('surface_4panel', 'skipped')}\n"
+        f"  - 4-Panel Smooth 3D Terrain : {png_paths.get('smooth_surface_4panel', 'skipped')}\n"
+        f"  - Raw vs Smooth Comparison  : {png_paths.get('raw_vs_smooth', 'skipped')}\n"
+        f"  - Individual Bar / Smooth   : {os.path.join(out_dir, 'individual')} & individual_smooth"
     )
     return {
         "interactive_html": html_path,
@@ -620,7 +838,7 @@ def generate_3d_outlier_visuals(
 
 def main(argv: Optional[List[str]] = None) -> None:
     ap = argparse.ArgumentParser(
-        description="Render 3D bar histograms, 3D surface landscapes, and an interactive rotatable 3D HTML viewer from real dump tensors."
+        description="Render 3D bar histograms, raw & smoothed 3D surface landscapes, and an interactive rotatable 3D HTML viewer."
     )
     ap.add_argument("--root", required=True, help="Dump root directory (DeepSeek dsv41 or Qwen ctlab_manifest)")
     ap.add_argument("--out-dir", default="./output/dpsk_3d_viz", help="Output directory for 3D PNGs and interactive HTML")
@@ -631,6 +849,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--layer", default="layer_00", help="Layer directory (default: layer_00)")
     ap.add_argument("--entry-snapshot", default=None, help="Optional entry_snapshot dir for DeepSeek .pt dumps")
     ap.add_argument("--device", default="cuda", help="Compute device (cuda / cuda:0 / cpu)")
+    ap.add_argument("--smooth-sigma", type=float, default=1.2, help="Gaussian smoothing sigma for smoothed 3D surfaces (default: 1.2)")
     ap.add_argument("--elev", type=float, default=28.0, help="3D camera elevation angle in degrees (default: 28)")
     ap.add_argument("--azim", type=float, default=-52.0, help="3D camera azimuth angle in degrees (default: -52)")
     ap.add_argument("--lang", default="auto", choices=["auto", "zh", "en"])
@@ -648,6 +867,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         layer=args.layer,
         entry_snapshot=args.entry_snapshot,
         device=args.device,
+        smooth_sigma=args.smooth_sigma,
         elev=args.elev,
         azim=args.azim,
         lang=args.lang,
