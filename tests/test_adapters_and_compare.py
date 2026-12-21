@@ -474,3 +474,23 @@ def test_spatial_periodicity_zero_runs_and_persistence(tmp_path: Path) -> None:
     assert "S6_forward_vs_backward_mirror_and_token0.png" in g_txt
 
 
+def test_plot_3d_interactive_html_and_hero_selection(tmp_path: Path) -> None:
+    from llm_operand_toolkit.plot_3d import _select_hero_four, build_interactive_3d_html
+
+    sample_grid = [[0.1, 0.2, 1.5], [0.1, 0.2, 1.4]]
+    items = [
+        {"module": "attn.wq_a", "operand": "activation", "label": "wq_a | act", "title": "前向激活 wq_a", "slug": "wq_a_act", "shape": (481, 5120), "absmax": 0.59, "rms": 0.03, "med_abs": 0.02, "bar_grid": sample_grid},
+        {"module": "attn.wq_a", "operand": "activation_grad", "label": "wq_a | grad", "title": "反向梯度 wq_a", "slug": "wq_a_grad", "shape": (481, 1280), "absmax": 1e-3, "rms": 5e-5, "med_abs": 2e-5, "bar_grid": sample_grid},
+        {"module": "ffn.experts.down_proj", "operand": "activation", "label": "moe.down | act", "title": "MoE 下投影激活", "slug": "moe_down_act", "shape": (2435, 2304), "absmax": 8.79, "rms": 0.12, "med_abs": 0.05, "bar_grid": sample_grid},
+        {"module": "attn.wq_a", "operand": "weights", "label": "wq_a | wt", "title": "模型权重 wq_a", "slug": "wq_a_wt", "shape": (5120, 1280), "absmax": 0.12, "rms": 0.02, "med_abs": 0.01, "bar_grid": sample_grid},
+    ]
+    hero = _select_hero_four(items)
+    assert len(hero) == 4
+    out_html = build_interactive_3d_html("DeepSeek-V4.1", hero, str(tmp_path / "3d.html"))
+    txt = Path(out_html).read_text(encoding="utf-8")
+    assert "3D 离群值立体直方图" in txt
+    assert "wq_a_act" in txt
+    assert "5120" in txt
+
+
+
