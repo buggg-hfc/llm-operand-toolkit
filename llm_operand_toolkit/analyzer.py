@@ -15,13 +15,14 @@ import multiprocessing as mp
 import os
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
 from .adapters import DeepSeekV41Adapter, detect_adapter
+from .matmul_sim import quick_spatial_metrics
 from .metrics import (
     FP8_SPECS,
     Q_GRID_CORE,
@@ -33,6 +34,7 @@ from .metrics import (
     normalize_device,
     safe_rms,
 )
+from .spatial_analyzer import summarize_zero_row_runs
 
 
 def _moments(x: torch.Tensor) -> Tuple[float, float, float, float]:
@@ -87,6 +89,134 @@ def _two_level_log_scale(log_s: torch.Tensor, block_size: int = 32) -> Dict[str,
         "block_quantiles": [0.0 for _ in Q_GRID_STRUCT],
         "local_quantiles": [round(v, 6) for v in fast_quantiles(log_s, Q_GRID_STRUCT)],
     }
+
+
+def _extract_spatial_model(
+    X_fit: torch.Tensor,
+    X_full: torch.Tensor,
+    row_is_zero: torch.Tensor,
+    g_rms: float,
+    eps: float = 1e-12,
+) -> Dict[str, Any]:
+    """Extract lightweight 2D spatial structure for faithful synthesis (attribution, spikes, DC bias, periodicity, twins)."""
+    E, M, C = int(X_full.shape[0]), int(X_full.shape[1]), int(X_full.shape[2])
+    z_loc = (
+        summarize_zero_row_runs([bool(v) for v in row_is_zero[0].cpu().tolist()])["location_tag"]
+        if (E == 1 and M > 1)
+        else ("scattered" if bool(row_is_zero.any()) else "none")
+    )
+    default_sm: Dict[str, Any] = {
+        "outlier_pattern": "uniform",
+        "col_driven_pct": 0.0,
+        "row_driven_pct": 0.0,
+        "intersection_pct": 0.0,
+        "isolated_point_pct": 0.0,
+        "isolated_spike_rate": 0.0,
+        "isolated_spike_pos_prob": 0.5,
+        "isolated_spike_abs_over_rms_q": [0.0, 0.0, 0.0, 0.0, 0.0],
+        "dc_col_ratio": 0.0,
+        "dc_col_mean_strength": 0.0,
+        "dc_col_pos_prob": 0.5,
+        "periodic_col_stride": None,
+        "periodic_col_offsets": [],
+        "periodic_col_mult": 1.0,
+        "periodic_col_corr": 0.0,
+        "twin_col_corr": 0.0,
+        "zero_row_location": z_loc,
+    }
+    x2_act = X_fit.reshape(-1, C)
+    x2_full = X_full.reshape(-1, C)
+    if x2_act.shape[0] < 2 or C < 2:
+        return default_sm
+
+    qsm = quick_spatial_metrics(x2_full)
+    sm = dict(default_sm)
+    sm.update(
+        {
+            "outlier_pattern": qsm["outlier_pattern"],
+            "col_driven_pct": qsm["col_driven_pct"],
+            "row_driven_pct": qsm["row_driven_pct"],
+            "intersection_pct": qsm["intersection_pct"],
+            "isolated_point_pct": qsm["isolated_point_pct"],
+            "zero_row_location": z_loc,
+        }
+    )
+
+    # 1. Isolated spike residual profile on active rows
+    abs_act = x2_act.abs()
+    col_rms = safe_rms(x2_act, dim=0)
+    row_rms = safe_rms(x2_act, dim=1)
+    flat_abs = abs_act.reshape(-1)
+    n_el = flat_abs.numel()
+    if n_el > 2_000_000:
+        thresh = float(torch.quantile(flat_abs[:: max(1, n_el // 2_000_000)], 0.999).item())
+    else:
+        thresh = float(torch.quantile(flat_abs, 0.999).item())
+    thresh = max(thresh, eps)
+    out_mask = abs_act >= thresh
+    k_c = max(1, int(math.ceil(C * 0.01)))
+    k_r = max(1, int(math.ceil(int(x2_act.shape[0]) * 0.01)))
+    hot_c = torch.zeros(C, dtype=torch.bool, device=x2_act.device)
+    hot_c[torch.topk(col_rms, k=min(k_c, C)).indices] = True
+    hot_r = torch.zeros(int(x2_act.shape[0]), dtype=torch.bool, device=x2_act.device)
+    hot_r[torch.topk(row_rms, k=min(k_r, int(x2_act.shape[0]))).indices] = True
+    iso_mask = out_mask & ~hot_c.unsqueeze(0) & ~hot_r.unsqueeze(1)
+    n_iso = int(iso_mask.sum().item())
+    if n_iso >= 4 and g_rms > eps:
+        iso_vals = x2_act[iso_mask]
+        sm["isolated_spike_rate"] = round(n_iso / max(n_el, 1), 6)
+        sm["isolated_spike_pos_prob"] = round(float((iso_vals > 0).float().mean().item()), 4)
+        sm["isolated_spike_abs_over_rms_q"] = [
+            round(v, 4) for v in fast_quantiles(iso_vals.abs() / max(g_rms, eps), [0.1, 0.25, 0.5, 0.75, 0.95])
+        ]
+
+    # 2. DC same-sign consistency on hot columns
+    col_mean = x2_act.mean(dim=0)
+    col_sign_cons = (col_mean.abs() / col_rms.clamp_min(eps)).clamp(0.0, 1.0)
+    col_rms_med = float(col_rms.median().item()) + eps
+    dc_mask = (col_sign_cons >= 0.75) & (col_rms >= 1.5 * col_rms_med)
+    if bool(dc_mask.any()):
+        sm["dc_col_ratio"] = round(float(dc_mask.float().mean().item()), 6)
+        sm["dc_col_mean_strength"] = round(float(col_sign_cons[dc_mask].mean().item()), 4)
+        sm["dc_col_pos_prob"] = round(float((col_mean[dc_mask] >= 0).float().mean().item()), 4)
+
+    # 3. Column periodicity (RoPE / head-folded peaks) & SwiGLU +H twin correlation
+    log_c = torch.log(col_rms.clamp_min(eps))
+    centered = log_c - log_c.mean()
+    var = float((centered * centered).sum().item())
+    if var > 1e-18:
+        best_p: Optional[int] = None
+        best_corr = 0.0
+        for lag in (32, 64, 128, 256):
+            if lag * 2 <= C:
+                corr = float((centered[:-lag] * centered[lag:]).sum().item()) / var
+                if corr > best_corr:
+                    best_corr = corr
+                    best_p = lag
+        if best_p is not None and best_corr >= 0.30:
+            fold_d = next((d for d in (256, 128, 64, 32) if C >= 2 * d and C % d == 0 and d >= best_p), best_p)
+            if C % fold_d == 0 and C >= 2 * fold_d:
+                fold_prof = col_rms.reshape(-1, fold_d).mean(dim=0)
+                f_med = float(fold_prof.median().item()) + eps
+                ratios = fold_prof / f_med
+                peak_idx = torch.nonzero(ratios >= 1.5, as_tuple=False).reshape(-1)
+                if peak_idx.numel() > 0:
+                    order = torch.argsort(ratios[peak_idx], descending=True)[:4]
+                    sel_off = [int(peak_idx[i].item()) for i in order]
+                    sm["periodic_col_stride"] = int(fold_d)
+                    sm["periodic_col_offsets"] = sel_off
+                    sm["periodic_col_mult"] = round(float(ratios[peak_idx[order]].mean().item()), 3)
+                    sm["periodic_col_corr"] = round(best_corr, 4)
+
+        if C >= 64 and C % 2 == 0:
+            half = C // 2
+            a = log_c[:half] - log_c[:half].mean()
+            b = log_c[half:] - log_c[half:].mean()
+            denom = math.sqrt(float((a * a).sum().item()) * float((b * b).sum().item()))
+            if denom > 1e-18:
+                sm["twin_col_corr"] = round(max(0.0, float((a * b).sum().item()) / denom), 4)
+
+    return sm
 
 
 def factorize_tensor(x_active: torch.Tensor, eps: float = 1e-12) -> Dict[str, Any]:
@@ -187,6 +317,7 @@ def factorize_tensor(x_active: torch.Tensor, eps: float = 1e-12) -> Dict[str, An
     expert_rms_ratio = float((expert_rms.max() / expert_rms.min().clamp_min(eps)).item()) if E > 1 else 1.0
 
     canon_shape = [int(E), int(M), int(C)] if orig_ndim == 3 else ([int(C)] if orig_ndim == 1 else [int(M), int(C)])
+    spatial_model = _extract_spatial_model(X_fit, X, row_is_zero, g_rms=g_rms, eps=eps)
 
     return {
         "canonical_shape": canon_shape,
@@ -244,6 +375,7 @@ def factorize_tensor(x_active: torch.Tensor, eps: float = 1e-12) -> Dict[str, An
             "zero_col_ratio": round(zero_col_ratio, 6),
             "zero_row_ratio": round(zero_row_ratio, 6),
             "zero_row_contiguous_ratio": round(zero_row_contiguous_ratio, 4),
+            "spatial_model": spatial_model,
         },
     }
 
@@ -372,6 +504,55 @@ def aggregate_profiles(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
     gm["zero_col_ratio"] = _avg_scalar(lambda e: e["generative_model"]["zero_col_ratio"])
     gm["zero_row_ratio"] = _avg_scalar(lambda e: e["generative_model"]["zero_row_ratio"])
     gm["zero_row_contiguous_ratio"] = _avg_scalar(lambda e: e["generative_model"].get("zero_row_contiguous_ratio", 0.0))
+
+    sm_entries = [e["generative_model"]["spatial_model"] for e in entries if e["generative_model"].get("spatial_model")]
+    if sm_entries:
+        n_sm = len(sm_entries)
+
+        def _sm_avg(key: str, default: float = 0.0) -> float:
+            return round(sum(float(s.get(key, default)) for s in sm_entries) / n_sm, 6)
+
+        pat_votes = Counter(str(s.get("outlier_pattern", "uniform")) for s in sm_entries)
+        zloc_votes = Counter(str(s.get("zero_row_location", "none")) for s in sm_entries)
+        p_entries = [s for s in sm_entries if s.get("periodic_col_stride") and s.get("periodic_col_offsets")]
+        if p_entries and len(p_entries) * 2 >= n_sm:
+            stride_vote = Counter(int(s["periodic_col_stride"]) for s in p_entries).most_common(1)[0][0]
+            same_s = [s for s in p_entries if int(s["periodic_col_stride"]) == stride_vote]
+            off_cnt = Counter(int(o) for s in same_s for o in s["periodic_col_offsets"])
+            top_offs = [o for o, _ in off_cnt.most_common(4)]
+            p_stride: Optional[int] = stride_vote
+            p_mult = round(sum(float(s.get("periodic_col_mult", 1.0)) for s in same_s) / len(same_s), 3)
+            p_corr = round(sum(float(s.get("periodic_col_corr", 0.0)) for s in same_s) / len(same_s), 4)
+        else:
+            p_stride, top_offs, p_mult, p_corr = None, [], 1.0, 0.0
+
+        iso_q_len = len(sm_entries[0].get("isolated_spike_abs_over_rms_q", [0.0] * 5))
+        iso_q_avg = [
+            round(
+                sum(float(s.get("isolated_spike_abs_over_rms_q", [0.0] * iso_q_len)[i]) for s in sm_entries) / n_sm,
+                4,
+            )
+            for i in range(iso_q_len)
+        ]
+        gm["spatial_model"] = {
+            "outlier_pattern": pat_votes.most_common(1)[0][0],
+            "col_driven_pct": _sm_avg("col_driven_pct"),
+            "row_driven_pct": _sm_avg("row_driven_pct"),
+            "intersection_pct": _sm_avg("intersection_pct"),
+            "isolated_point_pct": _sm_avg("isolated_point_pct"),
+            "isolated_spike_rate": _sm_avg("isolated_spike_rate"),
+            "isolated_spike_pos_prob": _sm_avg("isolated_spike_pos_prob", 0.5),
+            "isolated_spike_abs_over_rms_q": iso_q_avg,
+            "dc_col_ratio": _sm_avg("dc_col_ratio"),
+            "dc_col_mean_strength": _sm_avg("dc_col_mean_strength"),
+            "dc_col_pos_prob": _sm_avg("dc_col_pos_prob", 0.5),
+            "periodic_col_stride": p_stride,
+            "periodic_col_offsets": top_offs,
+            "periodic_col_mult": p_mult,
+            "periodic_col_corr": p_corr,
+            "twin_col_corr": _sm_avg("twin_col_corr"),
+            "zero_row_location": zloc_votes.most_common(1)[0][0],
+        }
 
     for k in (
         "mean", "std", "rms", "absmax", "skewness", "excess_kurtosis", "exact_zero_ratio",

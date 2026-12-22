@@ -10,7 +10,17 @@ from .compact_outlier_plot import classify_outlier_pattern, generate_compact_out
 from .comparator import compare_profile_dbs, write_comparison_outputs
 from .plot_3d import build_interactive_3d_html, generate_3d_outlier_visuals
 from .ppt_exporter import build_executive_summary_data, export_executive_presentation
-from .presets import BASE_DISTRIBUTIONS, PRESETS, get_preset, list_presets
+from .presets import (
+    BASE_DISTRIBUTIONS,
+    OUTLIER_PATTERNS,
+    PRESETS,
+    TRIPLET_PRESETS,
+    expand_outlier_pattern,
+    get_preset,
+    get_triplet_preset,
+    list_presets,
+    list_triplet_presets,
+)
 from .spatial_analyzer import (
     analyze_tensor_spatial_features,
     compute_cross_slice_persistence,
@@ -20,13 +30,19 @@ from .spatial_analyzer import (
 from .universal_stats import METRIC_GLOSSARY, compute_universal_stats
 from .visualizer import export_numeric_tables, generate_visualization_suite
 
-__version__ = "2.6.0"
+__version__ = "3.0.0"
 
 _LAZY_EXPORTS = {
     "OperandGenerator": (".generator", "OperandGenerator"),
+    "gen_data": (".generator", "gen_data"),
+    "gen_matmul_data": (".generator", "gen_matmul_data"),
     "inject_outliers": (".generator", "inject_outliers"),
     "parse_shape": (".generator", "parse_shape"),
     "run_batch_config": (".generator", "run_batch_config"),
+    "classify_2d_outlier_pattern": (".matmul_sim", "classify_2d_outlier_pattern"),
+    "eval_three_matmul_precision": (".matmul_sim", "eval_three_matmul_precision"),
+    "quick_spatial_metrics": (".matmul_sim", "quick_spatial_metrics"),
+    "simulate_three_matmul": (".matmul_sim", "simulate_three_matmul"),
     "FP8_SPECS": (".metrics", "FP8_SPECS"),
     "Q_GRID_CORE": (".metrics", "Q_GRID_CORE"),
     "Q_GRID_STRUCT": (".metrics", "Q_GRID_STRUCT"),
@@ -62,14 +78,17 @@ __all__ = [
     "GenericDirAdapter",
     "KimiK3GmmAdapter",
     "METRIC_GLOSSARY",
+    "OUTLIER_PATTERNS",
     "OperandGenerator",
     "PRESETS",
     "Q_GRID_CORE",
     "Q_GRID_STRUCT",
+    "TRIPLET_PRESETS",
     "align_marginal_quantiles",
     "analyze_tensor_spatial_features",
     "build_executive_summary_data",
     "build_interactive_3d_html",
+    "classify_2d_outlier_pattern",
     "classify_distribution_tags",
     "classify_outlier_pattern",
     "compare_profile_dbs",
@@ -80,25 +99,33 @@ __all__ = [
     "detect_column_periodicity",
     "eval_bf16_metrics",
     "eval_mxfp8_axis_metrics",
+    "eval_three_matmul_precision",
     "expand_ascend_e8m0_scale",
+    "expand_outlier_pattern",
     "export_executive_presentation",
     "export_numeric_tables",
     "fast_quantiles",
+    "gen_data",
+    "gen_matmul_data",
     "generate_3d_outlier_visuals",
     "generate_compact_outlier_figure",
     "generate_visualization_suite",
     "get_preset",
+    "get_triplet_preset",
     "inject_outliers",
     "list_presets",
+    "list_triplet_presets",
     "normalize_device",
     "pack_ascend_mxfp8",
     "parse_shape",
     "plan_compact_grid",
+    "quick_spatial_metrics",
     "run_batch_config",
     "run_spatial_analysis",
     "safe_rms",
     "safe_sqnr_metrics",
     "sample_empirical_cdf",
+    "simulate_three_matmul",
     "wasserstein_1d",
     "write_comparison_outputs",
 ]

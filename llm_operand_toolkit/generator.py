@@ -1,18 +1,21 @@
-"""Configurable multi-mode LLM operand generator (BF16 / FP16 / FP32 / Ascend MXFP8).
+"""Configurable multi-mode LLM operand & 3-MatMul triplet generator (BF16 / FP16 / FP32 / Ascend MXFP8).
+
+Top-level Python API (default in-memory, no disk write unless ``out=...`` is specified):
+  - ``gen_data(...)``: Returns a ``torch.Tensor`` directly for single-tensor synthesis, or a coherent
+    3-MatMul triplet dict ``{"X", "W", "dY", "group_list", "fwd", "dgrad", "wgrad", ...}`` when
+    ``mode="triplet"`` or ``preset`` is a triplet preset.
+  - ``gen_matmul_data(...)``: Explicit wrapper for coherent 3-MatMul (``Fwd`` / ``dgrad`` / ``wgrad``) synthesis.
 
 Engines:
   1. ``profile`` (alias ``realistic``): Profile-driven synthesis from any model's ``profiles.json``
-     (DeepSeek V4.1, Qwen2.5, etc.), supporting random profile sampling + optional custom overrides
-     (scaling, directional structure, outlier injection, FP8-grid toggle).
-  2. ``parametric``: Standalone distribution engine supporting 10 base distributions, directional
-     row/column/block-32 structural modulation, contiguous/scattered zero masks, and fine-grained
-     outlier injection.
-  3. ``preset``: 18 curated presets (DeepSeek, calibrated Qwen2.5-3B, channel/token outliers, BF16/MXFP8 edges)
-     composable with arbitrary parameter overrides.
-  4. ``stress`` & ``cancel_pair``: Targeted BF16 & MXFP8 hardware corner cases (``bf16_edge``,
-     ``e8m0_boundary``, ``high_crest``, ``zero_and_subnormal``, ``moe_unaligned_groups``, ``cancel_pair``).
-  5. Batch generation via JSON or YAML config files (``--config suite.json|suite.yaml``),
-     exporting ``.pt`` or ``.npy`` tensors plus a measured ``suite_manifest.json``.
+     (DeepSeek-V4.1, Qwen2.5, Kimi-K3, etc.), preserving 1D distribution, 2D spatial attribution,
+     DC-consistent columns, RoPE periodic columns, SwiGLU twin columns, isolated spikes, and MoE routing.
+  2. ``triplet``: Coherent ``(X, W, dY, group_list)`` layer bundles for end-to-end ``Fwd`` / ``dgrad`` / ``wgrad``
+     evaluation, supporting both profile-driven and preset/parametric generation.
+  3. ``parametric``: Standalone engine with 10 base distributions, 5 unified spatial outlier patterns
+     (``col`` / ``row`` / ``dual`` / ``isolated`` / ``uniform``), directional/architectural controls, and outlier injection.
+  4. ``preset``: 30 single-tensor presets + 8 3-MatMul triplet presets (DeepSeek, Qwen2.5-3B, Kimi-K3, 5-type, stress).
+  5. ``stress`` & ``cancel_pair`` + JSON/YAML batch suites.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 
 from .adapters import save_torch_as_npy
+from .matmul_sim import simulate_three_matmul
 from .metrics import (
     BF16_MIN_NORMAL,
     BF16_MIN_SUBNORMAL,
@@ -40,7 +44,17 @@ from .metrics import (
     safe_rms,
     sample_empirical_cdf,
 )
-from .presets import BASE_DISTRIBUTIONS, PRESETS, get_preset, list_presets
+from .presets import (
+    BASE_DISTRIBUTIONS,
+    OUTLIER_PATTERNS,
+    PRESETS,
+    TRIPLET_PRESETS,
+    expand_outlier_pattern,
+    get_preset,
+    get_triplet_preset,
+    list_presets,
+    list_triplet_presets,
+)
 
 
 def parse_shape(raw_shape: Optional[Sequence[str | int]]) -> Optional[Tuple[int, ...]]:
@@ -164,6 +178,38 @@ def _sample_base_distribution(
     return x
 
 
+def _apply_zero_rows(
+    X: torch.Tensor,
+    n_zr: int,
+    mode: str,
+    gen: torch.Generator,
+) -> torch.Tensor:
+    """Zero out ``n_zr`` rows along dim=1 of ``X [E, M, C]`` using ``tail``, ``head``, ``bands``, or ``scattered``."""
+    E, M, _ = X.shape
+    if n_zr <= 0 or M <= 1:
+        return X
+    n_zr = min(n_zr, M - 1)
+    m = mode.lower()
+    if m in ("tail", "tail_concentrated"):
+        X[:, M - n_zr :, :] = 0.0
+    elif m in ("head", "head_concentrated"):
+        X[:, :n_zr, :] = 0.0
+    elif m in ("bands", "contiguous_bands") and n_zr >= 4:
+        n_bands = min(3, max(2, n_zr // 4))
+        base_len = n_zr // n_bands
+        rem = n_zr - base_len * n_bands
+        stride = max(M // n_bands, 1)
+        for b in range(n_bands):
+            blen = base_len + (1 if b < rem else 0)
+            st = min(b * stride + max(0, (stride - blen) // 2), max(0, M - blen))
+            X[:, st : st + blen, :] = 0.0
+    else:
+        for e in range(E):
+            perm = torch.randperm(M, generator=gen, device=X.device)[:n_zr]
+            X[e, perm, :] = 0.0
+    return X
+
+
 def _apply_directional_structure(
     x: torch.Tensor,
     gen: torch.Generator,
@@ -172,20 +218,32 @@ def _apply_directional_structure(
     col_outlier_ratio: float = 0.02,
     col_outlier_mult: float = 10.0,
     col_bias_std: float = 0.0,
+    col_dc_ratio: float = 0.0,
+    col_dc_strength: float = 0.92,
+    col_dc_sign: str = "both",
+    periodic_col_stride: Optional[int] = None,
+    periodic_col_offsets: Optional[Sequence[int]] = None,
+    periodic_col_mult: float = 4.0,
+    twin_col_corr: float = 0.0,
     row_scale_mode: str = "none",
     row_scale_sigma: float = 0.4,
     row_outlier_ratio: float = 0.02,
     row_outlier_mult: float = 10.0,
+    row0_mult: float = 1.0,
     zero_row_ratio: float = 0.0,
     zero_row_contiguous: bool = True,
+    zero_row_mode: Optional[str] = None,
     zero_col_ratio: float = 0.0,
     elem_zero_ratio: float = 0.0,
     block_crest_ratio: float = 0.0,
     block_crest_mult: float = 12.0,
     block_crest_axis: int = -1,
+    isolated_spike_ratio: float = 0.0,
+    isolated_spike_mult: float = 10.0,
+    isolated_spike_sign: str = "both",
     block_size: int = 32,
 ) -> torch.Tensor:
-    """Apply directional row/column/block-level structural features to a 2D/3D float32 tensor."""
+    """Apply directional row/column/architectural/isolated-spike/block-level structural features to a 2D/3D float32 tensor."""
     if x.ndim < 2:
         return x
     orig_ndim = x.ndim
@@ -193,7 +251,7 @@ def _apply_directional_structure(
     E, M, C = X.shape
     device = X.device
 
-    # 1. Column (channel) directional scaling & bias
+    # 1. Column (channel) directional scaling & architectural structures (twin / periodic / DC)
     if col_scale_mode != "none":
         if col_scale_mode == "lognormal":
             sc = torch.exp(torch.randn((E, 1, C), generator=gen, device=device) * col_scale_sigma)
@@ -203,22 +261,83 @@ def _apply_directional_structure(
         elif col_scale_mode == "outlier_cols":
             sc = torch.ones((E, 1, C), device=device)
             n_oc = max(1, int(round(C * col_outlier_ratio)))
-            for e in range(E):
-                idx = torch.randperm(C, generator=gen, device=device)[:n_oc]
-                sc[e, 0, idx] = col_outlier_mult
+            if twin_col_corr > 0.0 and C >= 4 and C % 2 == 0:
+                half = C // 2
+                n_half = max(1, n_oc // 2)
+                n_pair = int(round(n_half * min(max(twin_col_corr, 0.0), 1.0)))
+                for e in range(E):
+                    f_idx = torch.randperm(half, generator=gen, device=device)[:n_half]
+                    sc[e, 0, f_idx] = col_outlier_mult
+                    if n_pair > 0:
+                        sc[e, 0, f_idx[:n_pair] + half] = col_outlier_mult
+                    rem_b = max(0, n_half - n_pair)
+                    if rem_b > 0:
+                        b_idx = half + torch.randperm(half, generator=gen, device=device)[:rem_b]
+                        sc[e, 0, b_idx] = col_outlier_mult
+            else:
+                for e in range(E):
+                    idx = torch.randperm(C, generator=gen, device=device)[:n_oc]
+                    sc[e, 0, idx] = col_outlier_mult
         elif col_scale_mode == "gradient":
             ramp = torch.linspace(1.0 / max(col_outlier_mult, 1.0), max(col_outlier_mult, 1.0), C, device=device)
             sc = ramp.view(1, 1, C).expand(E, 1, C)
         else:
             raise ValueError(f"Unknown col_scale_mode: {col_scale_mode}")
+
+        if twin_col_corr > 0.0 and col_scale_mode != "outlier_cols" and C >= 4 and C % 2 == 0:
+            half = C // 2
+            rho = min(max(float(twin_col_corr), 0.0), 0.99)
+            log_f = torch.log(sc[:, :, :half].clamp_min(1e-12))
+            log_b = torch.log(sc[:, :, half:].clamp_min(1e-12))
+            mf = log_f.mean(dim=-1, keepdim=True)
+            sf = log_f.std(dim=-1, keepdim=True).clamp_min(1e-6)
+            mb = log_b.mean(dim=-1, keepdim=True)
+            sb = log_b.std(dim=-1, keepdim=True).clamp_min(1e-6)
+            zf = (log_f - mf) / sf
+            zb = (log_b - mb) / sb
+            z_mix = rho * zf + math.sqrt(max(1.0 - rho * rho, 0.0)) * zb
+            sc[:, :, half:] = torch.exp((mb + sb * z_mix).clamp(-15.0, 15.0))
+
         X = X * sc
 
+    if periodic_col_stride is not None and int(periodic_col_stride) >= 2 and C >= int(periodic_col_stride):
+        stride_p = int(periodic_col_stride)
+        offs = [int(o) % stride_p for o in (periodic_col_offsets if periodic_col_offsets else [0])]
+        off_set = set(offs)
+        p_idx = [c for c in range(C) if (c % stride_p) in off_set]
+        if p_idx:
+            p_t = torch.tensor(p_idx, dtype=torch.long, device=device)
+            X[:, :, p_t] = X[:, :, p_t] * float(periodic_col_mult)
+
     if col_bias_std > 0.0:
-        cur_rms = X.pow(2).mean().sqrt().clamp_min(1e-12)
+        cur_rms = safe_rms(X).clamp_min(1e-12)
         bias = torch.randn((E, 1, C), generator=gen, device=device) * (col_bias_std * cur_rms)
         X = X + bias
 
-    # 2. Row (token) directional scaling
+    if col_dc_ratio > 0.0 and M > 1:
+        rho_dc = min(max(float(col_dc_strength), 0.0), 0.995)
+        n_dc = max(1, int(round(C * col_dc_ratio)))
+        n_dc = min(n_dc, C)
+        for e in range(E):
+            if col_scale_mode != "none":
+                col_r = safe_rms(X[e], dim=0)
+                dc_idx = torch.topk(col_r, k=n_dc).indices
+            else:
+                dc_idx = torch.randperm(C, generator=gen, device=device)[:n_dc]
+            cols = X[e, :, dc_idx]  # [M, n_dc]
+            c_rms = safe_rms(cols, dim=0, keepdim=True).clamp_min(1e-12)
+            c_cent = cols - cols.mean(dim=0, keepdim=True)
+            c_std = safe_rms(c_cent, dim=0, keepdim=True).clamp_min(1e-12)
+            c_unit = c_cent / c_std
+            if col_dc_sign == "pos":
+                sgn = torch.ones((1, n_dc), device=device, dtype=torch.float32)
+            elif col_dc_sign == "neg":
+                sgn = -torch.ones((1, n_dc), device=device, dtype=torch.float32)
+            else:
+                sgn = torch.randint(0, 2, (1, n_dc), generator=gen, device=device).float() * 2.0 - 1.0
+            X[e, :, dc_idx] = sgn * (rho_dc * c_rms) + math.sqrt(max(1.0 - rho_dc * rho_dc, 0.0)) * c_rms * c_unit
+
+    # 2. Row (token) directional scaling & explicit Token-0 burst
     if row_scale_mode != "none":
         if row_scale_mode == "lognormal":
             sr = torch.exp(torch.randn((E, M, 1), generator=gen, device=device) * row_scale_sigma)
@@ -247,7 +366,28 @@ def _apply_directional_structure(
             raise ValueError(f"Unknown row_scale_mode: {row_scale_mode}")
         X = X * sr
 
-    # 3. Intra-block Crest Factor spikes along chosen axis
+    if row0_mult != 1.0 and M > 1:
+        X[:, 0, :] = X[:, 0, :] * float(row0_mult)
+
+    # 3. Isolated random 2D spikes (e.g. Kimi-K3 down_proj 93.9% isolated spikes)
+    if isolated_spike_ratio > 0.0:
+        base_rms = float(safe_rms(X).item())
+        mag = max(base_rms, 1e-12) * float(isolated_spike_mult)
+        n_per_e = max(1, int(round(M * C * isolated_spike_ratio)))
+        n_per_e = min(n_per_e, M * C)
+        for e in range(E):
+            flat_e = X[e].reshape(-1)
+            idx = torch.randint(0, M * C, (n_per_e,), generator=gen, device=device)
+            jitter = 0.75 + 0.60 * torch.rand((n_per_e,), generator=gen, device=device)
+            if isolated_spike_sign == "pos":
+                sgn = torch.ones((n_per_e,), device=device, dtype=torch.float32)
+            elif isolated_spike_sign == "neg":
+                sgn = -torch.ones((n_per_e,), device=device, dtype=torch.float32)
+            else:
+                sgn = torch.randint(0, 2, (n_per_e,), generator=gen, device=device).float() * 2.0 - 1.0
+            flat_e[idx] = sgn * mag * jitter
+
+    # 4. Intra-block Crest Factor spikes along chosen axis
     if block_crest_ratio > 0.0:
         out_tmp = X.squeeze(0) if orig_ndim == 2 else X
         ax = block_crest_axis % out_tmp.ndim
@@ -267,7 +407,7 @@ def _apply_directional_structure(
                 out_tmp = moved.movedim(-1, ax).contiguous()
                 X = out_tmp.unsqueeze(0) if orig_ndim == 2 else out_tmp
 
-    # 4. Structural & element sparsity masks
+    # 5. Structural & element sparsity masks
     if zero_col_ratio > 0.0:
         n_zc = min(C - 1, max(1, int(round(C * zero_col_ratio)))) if C > 1 else 0
         if n_zc > 0:
@@ -277,13 +417,8 @@ def _apply_directional_structure(
 
     if zero_row_ratio > 0.0:
         n_zr = min(M - 1, max(1, int(round(M * zero_row_ratio)))) if M > 1 else 0
-        if n_zr > 0:
-            if zero_row_contiguous:
-                X[:, M - n_zr :, :] = 0.0
-            else:
-                for e in range(E):
-                    perm = torch.randperm(M, generator=gen, device=device)[:n_zr]
-                    X[e, perm, :] = 0.0
+        eff_zmode = zero_row_mode or ("tail" if zero_row_contiguous else "scattered")
+        X = _apply_zero_rows(X, n_zr, eff_zmode, gen)
 
     if elem_zero_ratio > 0.0:
         mask = torch.rand(X.shape, generator=gen, device=device) < elem_zero_ratio
@@ -609,6 +744,9 @@ class OperandGenerator:
     ) -> Dict[str, Any]:
         torch_dt = getattr(torch, dtype)
         tensor_out = out.to(torch_dt).contiguous()
+        group_list_t = (
+            torch.tensor(group_ends, dtype=torch.int64, device=tensor_out.device) if group_ends is not None else None
+        )
         result: Dict[str, Any] = {
             "key": key,
             "mode": mode,
@@ -616,6 +754,7 @@ class OperandGenerator:
             "shape": list(tensor_out.shape),
             "tensor": tensor_out,
             "group_ends": group_ends,
+            "group_list": group_list_t,
             "capacity_tail": capacity_tail,
         }
         if pack_mxfp8:
@@ -661,17 +800,29 @@ class OperandGenerator:
         col_outlier_ratio: float = 0.02,
         col_outlier_mult: float = 10.0,
         col_bias_std: float = 0.0,
+        col_dc_ratio: float = 0.0,
+        col_dc_strength: float = 0.92,
+        col_dc_sign: str = "both",
+        periodic_col_stride: Optional[int] = None,
+        periodic_col_offsets: Optional[Sequence[int]] = None,
+        periodic_col_mult: float = 4.0,
+        twin_col_corr: float = 0.0,
         row_scale_mode: str = "none",
         row_scale_sigma: float = 0.4,
         row_outlier_ratio: float = 0.02,
         row_outlier_mult: float = 10.0,
+        row0_mult: float = 1.0,
         zero_row_ratio: float = 0.0,
         zero_row_contiguous: bool = True,
+        zero_row_mode: Optional[str] = None,
         zero_col_ratio: float = 0.0,
         elem_zero_ratio: float = 0.0,
         block_crest_ratio: float = 0.0,
         block_crest_mult: float = 12.0,
         block_crest_axis: int = -1,
+        isolated_spike_ratio: float = 0.0,
+        isolated_spike_mult: float = 10.0,
+        isolated_spike_sign: str = "both",
         outlier_mode: str = "none",
         outlier_ratio: float = 0.001,
         outlier_count: Optional[int] = None,
@@ -686,7 +837,7 @@ class OperandGenerator:
         scale_rule: str = "ocp_floor",
         label: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Generate a custom parametric tensor with directional features and controllable outlier injection."""
+        """Generate a custom parametric tensor with directional, architectural, and controllable outlier features."""
         device = normalize_device(device)
         gen = torch.Generator(device=device)
         gen.manual_seed(seed)
@@ -714,17 +865,29 @@ class OperandGenerator:
             col_outlier_ratio=col_outlier_ratio,
             col_outlier_mult=col_outlier_mult,
             col_bias_std=col_bias_std,
+            col_dc_ratio=col_dc_ratio,
+            col_dc_strength=col_dc_strength,
+            col_dc_sign=col_dc_sign,
+            periodic_col_stride=periodic_col_stride,
+            periodic_col_offsets=periodic_col_offsets,
+            periodic_col_mult=periodic_col_mult,
+            twin_col_corr=twin_col_corr,
             row_scale_mode=row_scale_mode,
             row_scale_sigma=row_scale_sigma,
             row_outlier_ratio=row_outlier_ratio,
             row_outlier_mult=row_outlier_mult,
+            row0_mult=row0_mult,
             zero_row_ratio=zero_row_ratio,
             zero_row_contiguous=zero_row_contiguous,
+            zero_row_mode=zero_row_mode,
             zero_col_ratio=zero_col_ratio,
             elem_zero_ratio=elem_zero_ratio,
             block_crest_ratio=block_crest_ratio,
             block_crest_mult=block_crest_mult,
             block_crest_axis=block_crest_axis,
+            isolated_spike_ratio=isolated_spike_ratio,
+            isolated_spike_mult=isolated_spike_mult,
+            isolated_spike_sign=isolated_spike_sign,
         )
         out = inject_outliers(
             out,
@@ -839,23 +1002,35 @@ class OperandGenerator:
         fp8_dtype: str = "float8_e4m3fn",
         scale_rule: Optional[str] = None,
         with_moe_groups: Optional[bool] = None,
-        # Optional post-profile directional / outlier customization
+        # Optional post-profile directional / architectural / outlier customization
         col_scale_mode: str = "none",
         col_scale_sigma: float = 0.4,
         col_outlier_ratio: float = 0.02,
         col_outlier_mult: float = 10.0,
         col_bias_std: float = 0.0,
+        col_dc_ratio: float = 0.0,
+        col_dc_strength: float = 0.92,
+        col_dc_sign: str = "both",
+        periodic_col_stride: Optional[int] = None,
+        periodic_col_offsets: Optional[Sequence[int]] = None,
+        periodic_col_mult: float = 4.0,
+        twin_col_corr: float = 0.0,
         row_scale_mode: str = "none",
         row_scale_sigma: float = 0.4,
         row_outlier_ratio: float = 0.02,
         row_outlier_mult: float = 10.0,
+        row0_mult: float = 1.0,
         zero_row_ratio: float = 0.0,
         zero_row_contiguous: bool = True,
+        zero_row_mode: Optional[str] = None,
         zero_col_ratio: float = 0.0,
         elem_zero_ratio: float = 0.0,
         block_crest_ratio: float = 0.0,
         block_crest_mult: float = 12.0,
         block_crest_axis: int = -1,
+        isolated_spike_ratio: float = 0.0,
+        isolated_spike_mult: float = 10.0,
+        isolated_spike_sign: str = "both",
         outlier_mode: str = "none",
         outlier_ratio: float = 0.001,
         outlier_count: Optional[int] = None,
@@ -863,10 +1038,11 @@ class OperandGenerator:
         outlier_abs: Optional[float] = None,
         outlier_sign: str = "both",
     ) -> Dict[str, Any]:
-        """Generate a profile-driven synthetic tensor (DeepSeek / Qwen / any profiled model) with optional overrides."""
+        """Generate a profile-driven synthetic tensor (DeepSeek / Qwen / Kimi / any profiled model) with 2D spatial fidelity."""
         device = normalize_device(device)
         resolved_key, prof = self.get_profile(key, seed=seed, key_filter=key_filter)
         gm = prof["generative_model"]
+        sm = gm.get("spatial_model") or {}
         target_shape = tuple(shape) if shape is not None else tuple(prof["canonical_shape"])
         if len(target_shape) == 1:
             E, M, C = 1, 1, target_shape[0]
@@ -884,7 +1060,52 @@ class OperandGenerator:
         q_core = gm["q_grid_core"]
 
         s_c = self._sample_two_level_scale(E, C, q_struct, gm["chan_log_scale"], gen, device).unsqueeze(1)
+
+        # Preserve measured RoPE / head-folded periodic column layout from spatial_model
+        p_stride = sm.get("periodic_col_stride")
+        p_offs = sm.get("periodic_col_offsets") or []
+        p_mult = float(sm.get("periodic_col_mult", 1.0))
+        if p_stride and p_offs and p_mult > 1.3 and C >= int(p_stride):
+            stride_i = int(p_stride)
+            off_set = {int(o) % stride_i for o in p_offs}
+            p_idx = [c for c in range(C) if (c % stride_i) in off_set]
+            if p_idx:
+                p_t = torch.tensor(p_idx, dtype=torch.long, device=device)
+                sc_med = s_c.median(dim=-1, keepdim=True).values.clamp_min(1e-12)
+                s_c[:, :, p_t] = torch.maximum(s_c[:, :, p_t], sc_med * p_mult)
+
+        # Preserve measured SwiGLU +H twin-column scale correlation from spatial_model
+        sm_twin = float(sm.get("twin_col_corr", 0.0))
+        if sm_twin >= 0.35 and C >= 64 and C % 2 == 0:
+            half = C // 2
+            rho_t = min(sm_twin, 0.95)
+            lf = torch.log(s_c[:, :, :half].clamp_min(1e-12))
+            lb = torch.log(s_c[:, :, half:].clamp_min(1e-12))
+            zf = (lf - lf.mean(dim=-1, keepdim=True)) / lf.std(dim=-1, keepdim=True).clamp_min(1e-6)
+            zb = (lb - lb.mean(dim=-1, keepdim=True)) / lb.std(dim=-1, keepdim=True).clamp_min(1e-6)
+            z_mix = rho_t * zf + math.sqrt(max(1.0 - rho_t * rho_t, 0.0)) * zb
+            s_c[:, :, half:] = torch.exp((lb.mean(dim=-1, keepdim=True) + lb.std(dim=-1, keepdim=True) * z_mix).clamp(-35.0, 35.0))
+
         b_c_norm = sample_empirical_cdf((E, 1, C), q_struct, gm["chan_norm_bias_quantiles"], generator=gen, device=device)
+
+        # Preserve strong same-sign DC bias on hot columns (e.g. DeepSeek attn.wq_b)
+        dc_ratio = float(sm.get("dc_col_ratio", 0.0))
+        dc_str = float(sm.get("dc_col_mean_strength", 0.0))
+        if dc_ratio > 1e-4 and dc_str >= 0.75 and M > 1:
+            rho_dc = min(dc_str, 0.97)
+            target_bnorm = rho_dc / math.sqrt(max(1.0 - rho_dc * rho_dc, 0.05))
+            pos_p = float(sm.get("dc_col_pos_prob", 0.5))
+            k_dc = min(C, max(1, int(round(C * dc_ratio))))
+            for e in range(E):
+                top_dc = torch.topk(s_c[e, 0], k=k_dc).indices
+                sgn = torch.where(
+                    torch.rand((k_dc,), generator=gen, device=device) < pos_p,
+                    torch.ones((k_dc,), device=device),
+                    -torch.ones((k_dc,), device=device),
+                )
+                cur_abs = b_c_norm[e, 0, top_dc].abs()
+                b_c_norm[e, 0, top_dc] = sgn * torch.maximum(cur_abs, torch.full_like(cur_abs, target_bnorm))
+
         b_c = b_c_norm * s_c
 
         s_r = self._sample_two_level_scale(E, M, q_struct, gm["row_log_scale"], gen, device).unsqueeze(-1)
@@ -898,12 +1119,34 @@ class OperandGenerator:
         if calibrate_marginal and "global_core_quantiles" in gm and len(gm["global_core_quantiles"]) == len(q_core):
             X = align_marginal_quantiles(X, q_core, gm["global_core_quantiles"])
 
+        # Isolated spike tail guard (ensures Kimi-K3 / DeepSeek down_proj isolated spikes survive across averaged profiles)
+        iso_pct = float(sm.get("isolated_point_pct", 0.0))
+        iso_rate = float(sm.get("isolated_spike_rate", 0.0))
+        iso_q = sm.get("isolated_spike_abs_over_rms_q") or []
+        if iso_pct >= 50.0 and iso_rate > 0.0 and len(iso_q) >= 5 and iso_q[4] > 0.0:
+            cur_rms = float(safe_rms(X).item())
+            cur_max_ratio = float(X.abs().max().item()) / max(cur_rms, 1e-12)
+            if cur_rms > 0.0 and cur_max_ratio < 0.70 * float(iso_q[4]):
+                n_iso = min(M * C, max(1, int(round(M * C * iso_rate))))
+                p_pos = float(sm.get("isolated_spike_pos_prob", 0.5))
+                iso_probs = [0.1, 0.25, 0.5, 0.75, 0.95]
+                for e in range(E):
+                    flat_e = X[e].reshape(-1)
+                    idx = torch.randint(0, M * C, (n_iso,), generator=gen, device=device)
+                    mags = sample_empirical_cdf((n_iso,), iso_probs, [float(v) for v in iso_q], generator=gen, device=device)
+                    sgn = torch.where(
+                        torch.rand((n_iso,), generator=gen, device=device) < p_pos,
+                        torch.ones((n_iso,), device=device),
+                        -torch.ones((n_iso,), device=device),
+                    )
+                    flat_e[idx] = sgn * mags * cur_rms
+
         if scale_mult != 1.0:
             X = X * float(scale_mult)
         if mean_shift != 0.0:
             X = X + float(mean_shift)
         if outlier_scale != 1.0:
-            x_rms = X.pow(2).mean().sqrt().clamp_min(1e-12)
+            x_rms = safe_rms(X).clamp_min(1e-12)
             X = torch.where(X.abs() > 3.0 * x_rms, X * outlier_scale, X)
 
         z_col = float(gm.get("zero_col_ratio", 0.0))
@@ -918,12 +1161,12 @@ class OperandGenerator:
         if z_row > 1e-4:
             n_zr = min(M - 1, max(1, int(round(M * z_row)))) if M > 1 else 0
             if n_zr > 0:
-                if z_row_contig > 0.7:
-                    X[:, M - n_zr :, :] = 0.0
+                sm_zloc = str(sm.get("zero_row_location", ""))
+                if sm_zloc in ("tail_concentrated", "head_concentrated", "contiguous_bands", "scattered"):
+                    zmode = sm_zloc
                 else:
-                    for e in range(E):
-                        perm = torch.randperm(M, generator=gen, device=device)[:n_zr]
-                        X[e, perm, :] = 0.0
+                    zmode = "tail" if z_row_contig > 0.7 else "scattered"
+                X = _apply_zero_rows(X, n_zr, zmode, gen)
 
         z_elem_act = float(gm.get("exact_zero_ratio_active", gm.get("exact_zero_ratio", 0.0)))
         if z_elem_act > 0.01:
@@ -936,16 +1179,21 @@ class OperandGenerator:
 
         out = X.reshape(target_shape)
 
-        # Optional directional / outlier overlays requested on top of real profile
+        # Optional directional / architectural / outlier overlays requested on top of real profile
         if any(
             [
                 col_scale_mode != "none",
                 col_bias_std > 0.0,
+                col_dc_ratio > 0.0,
+                periodic_col_stride is not None,
+                twin_col_corr > 0.0,
                 row_scale_mode != "none",
+                row0_mult != 1.0,
                 zero_row_ratio > 0.0,
                 zero_col_ratio > 0.0,
                 elem_zero_ratio > 0.0,
                 block_crest_ratio > 0.0,
+                isolated_spike_ratio > 0.0,
             ]
         ):
             out = _apply_directional_structure(
@@ -956,17 +1204,29 @@ class OperandGenerator:
                 col_outlier_ratio=col_outlier_ratio,
                 col_outlier_mult=col_outlier_mult,
                 col_bias_std=col_bias_std,
+                col_dc_ratio=col_dc_ratio,
+                col_dc_strength=col_dc_strength,
+                col_dc_sign=col_dc_sign,
+                periodic_col_stride=periodic_col_stride,
+                periodic_col_offsets=periodic_col_offsets,
+                periodic_col_mult=periodic_col_mult,
+                twin_col_corr=twin_col_corr,
                 row_scale_mode=row_scale_mode,
                 row_scale_sigma=row_scale_sigma,
                 row_outlier_ratio=row_outlier_ratio,
                 row_outlier_mult=row_outlier_mult,
+                row0_mult=row0_mult,
                 zero_row_ratio=zero_row_ratio,
                 zero_row_contiguous=zero_row_contiguous,
+                zero_row_mode=zero_row_mode,
                 zero_col_ratio=zero_col_ratio,
                 elem_zero_ratio=elem_zero_ratio,
                 block_crest_ratio=block_crest_ratio,
                 block_crest_mult=block_crest_mult,
                 block_crest_axis=block_crest_axis,
+                isolated_spike_ratio=isolated_spike_ratio,
+                isolated_spike_mult=isolated_spike_mult,
+                isolated_spike_sign=isolated_spike_sign,
             )
 
         eff_axis = quant_axis if quant_axis is not None else -1
@@ -1048,12 +1308,387 @@ class OperandGenerator:
             capacity_tail=capacity_tail,
         )
 
+    def resolve_triplet_profile_keys(
+        self,
+        module: str,
+        precision: Optional[str] = None,
+        step: Optional[int | str] = None,
+        layer: Optional[int | str] = None,
+        rank: Optional[int | str] = None,
+    ) -> Dict[str, str]:
+        """Find matched ``(activation, weights, activation_grad)`` profile keys for ``module`` in ``profiles.json``."""
+        prec_f = str(precision).lower() if precision is not None else None
+        step_i: Optional[int] = None
+        if step is not None:
+            digs = "".join(ch for ch in str(step) if ch.isdigit())
+            step_i = int(digs) if digs else None
+        layer_s: Optional[str] = None
+        layer_i: Optional[int] = None
+        if layer is not None:
+            layer_s = str(layer)
+            digs = "".join(ch for ch in layer_s if ch.isdigit())
+            layer_i = int(digs) if digs else None
+        rank_i: Optional[int] = None
+        if rank is not None:
+            digs = "".join(ch for ch in str(rank) if ch.isdigit())
+            rank_i = int(digs) if digs else None
+
+        stores = (
+            (self.per_layer, self.layer_rank_all, self.agg)
+            if (layer is not None or rank is not None)
+            else (self.agg, self.layer_rank_all, self.per_layer)
+        )
+
+        def _match_store(store: Dict[str, Dict[str, Any]], exact_mod: bool) -> Dict[str, List[Tuple[str, Dict[str, Any]]]]:
+            buckets: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {"activation": [], "weights": [], "activation_grad": []}
+            for k, p in sorted(store.items()):
+                ident = p.get("identity") or {}
+                mod = str(ident.get("module", ""))
+                if exact_mod:
+                    if mod != module:
+                        continue
+                elif module not in mod and module not in k:
+                    continue
+                if prec_f is not None and str(ident.get("precision", "")).lower() != prec_f:
+                    continue
+                if step_i is not None and int(ident.get("step", -1)) != step_i:
+                    continue
+                if layer_i is not None:
+                    lyr = ident.get("layer")
+                    if str(lyr) == "all" or int(lyr) != layer_i:
+                        continue
+                elif layer_s is not None and layer_s != "all" and layer_s not in k:
+                    continue
+                if rank_i is not None:
+                    rk = ident.get("rank")
+                    if str(rk) == "all" or int(rk) != rank_i:
+                        continue
+                op = str(ident.get("operand", ""))
+                if op in buckets:
+                    buckets[op].append((k, p))
+            return buckets
+
+        def _pick(cands: List[Tuple[str, Dict[str, Any]]], pref_roles: Sequence[str]) -> Optional[str]:
+            for role in pref_roles:
+                for k, p in cands:
+                    if str((p.get("identity") or {}).get("consumer_role", "")) == role:
+                        return k
+            return cands[0][0] if cands else None
+
+        for exact in (True, False):
+            for store in stores:
+                if not store:
+                    continue
+                b = _match_store(store, exact_mod=exact)
+                kx = _pick(b["activation"], ("forward", "wgrad"))
+                kw = _pick(b["weights"], ("forward", "dgrad"))
+                kdy = _pick(b["activation_grad"], ("dgrad_and_wgrad", "dgrad", "wgrad"))
+                if kx and kw and kdy:
+                    return {"X": kx, "W": kw, "dY": kdy}
+
+        avail_mods = sorted({str((p.get("identity") or {}).get("module", "")) for p in self.agg.values() if p.get("identity")})
+        raise KeyError(
+            f"Could not find complete (activation, weights, activation_grad) triplet for module={module!r} "
+            f"(precision={precision}, step={step}, layer={layer}). Available modules: {avail_mods}"
+        )
+
+    def generate_matmul_triplet(
+        self,
+        preset: Optional[str] = None,
+        module: Optional[str] = None,
+        precision: Optional[str] = None,
+        step: Optional[int | str] = None,
+        layer: Optional[int | str] = None,
+        rank: Optional[int | str] = None,
+        M: Optional[int] = None,
+        C_in: Optional[int] = None,
+        C_out: Optional[int] = None,
+        num_experts: Optional[int] = None,
+        weight_layout: str = "in_out",
+        dtype: str = "bfloat16",
+        seed: int = 42,
+        device: str = "cpu",
+        x_spec: Optional[Dict[str, Any]] = None,
+        w_spec: Optional[Dict[str, Any]] = None,
+        dy_spec: Optional[Dict[str, Any]] = None,
+        group_ends: Optional[Sequence[int]] = None,
+        moe_unaligned: Optional[bool] = None,
+        preserve_fp8_grid: Optional[bool] = None,
+        compute_ref: bool = False,
+        ref_dtype: str = "fp32",
+        pack_mxfp8: bool = False,
+        fp8_dtype: str = "float8_e4m3fn",
+        scale_rule: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Generate a coherent 3-MatMul layer triplet ``(X, W, dY, group_list)`` in memory for ``Fwd / dgrad / wgrad``.
+
+        Works in 3 ways:
+          1. ``preset`` in ``TRIPLET_PRESETS`` (e.g. ``kimi_moe_down_triplet``, ``dpsk_moe_down_triplet``, ``qwen_mlp_down_triplet``)
+          2. Profile-driven via ``module`` (auto-resolving ``activation``, ``weights``, ``activation_grad`` from ``profiles.json``)
+          3. Fully custom parametric via ``(M, C_in, C_out, num_experts)`` + optional ``x_spec`` / ``w_spec`` / ``dy_spec``
+        """
+        device = normalize_device(device)
+        if weight_layout not in ("in_out", "out_in"):
+            raise ValueError(f"weight_layout must be 'in_out' or 'out_in', got {weight_layout!r}")
+
+        x_cfg: Dict[str, Any] = {}
+        w_cfg: Dict[str, Any] = {}
+        dy_cfg: Dict[str, Any] = {}
+        moe_prof: Optional[Dict[str, Any]] = None
+        profile_keys: Optional[Dict[str, str]] = None
+        w_profile_is_out_in = False
+        label = preset or module or "custom_triplet"
+
+        if preset is not None:
+            tcfg = get_triplet_preset(preset)
+            x_cfg.update(tcfg["X_spec"])
+            w_cfg.update(tcfg["W_spec"])
+            dy_cfg.update(tcfg["dY_spec"])
+            eff_M = int(M if M is not None else tcfg["default_M"])
+            eff_Cin = int(C_in if C_in is not None else tcfg["default_C_in"])
+            eff_Cout = int(C_out if C_out is not None else tcfg["default_C_out"])
+            if num_experts is not None:
+                is_moe = num_experts > 0
+                eff_E = int(num_experts) if is_moe else None
+            else:
+                is_moe = tcfg["architecture"] == "moe"
+                eff_E = int(tcfg["default_E"]) if (is_moe and tcfg.get("default_E")) else None
+            eff_unaligned = bool(tcfg.get("moe_unaligned", False)) if moe_unaligned is None else bool(moe_unaligned)
+            eff_dtype = dtype or str(tcfg.get("dtype", "bfloat16"))
+        elif module is not None and (self.agg or self.per_layer or self.layer_rank_all):
+            profile_keys = self.resolve_triplet_profile_keys(
+                module=module, precision=precision, step=step, layer=layer, rank=rank
+            )
+            _, p_x = self.get_profile(profile_keys["X"])
+            _, p_w = self.get_profile(profile_keys["W"])
+            _, p_dy = self.get_profile(profile_keys["dY"])
+            sx = p_x["canonical_shape"]
+            sw = p_w["canonical_shape"]
+            sdy = p_dy["canonical_shape"]
+            eff_M = int(M if M is not None else sx[0])
+            eff_Cin = int(C_in if C_in is not None else sx[-1])
+            eff_Cout = int(C_out if C_out is not None else sdy[-1])
+            moe_prof = p_x.get("moe") or p_dy.get("moe")
+            if num_experts is not None:
+                is_moe = num_experts > 0
+                eff_E = int(num_experts) if is_moe else None
+            else:
+                is_moe = (len(sw) == 3) or (moe_prof is not None)
+                eff_E = int(sw[0]) if len(sw) == 3 else (int(moe_prof["num_groups"]) if moe_prof else None)
+
+            # Detect whether the profiled weight was stored as [..., C_out, C_in] (e.g. PyTorch nn.Linear / dgrad role)
+            w_d0, w_d1 = int(sw[-2]), int(sw[-1])
+            if (w_d0 == int(sdy[-1]) and w_d1 == int(sx[-1])) and (w_d0 != w_d1):
+                w_profile_is_out_in = True
+            elif str((p_w.get("identity") or {}).get("source_format", "")) == "ctlab_manifest":
+                w_profile_is_out_in = True
+
+            x_cfg = {"mode": "profile", "key": profile_keys["X"], "with_moe_groups": False}
+            w_cfg = {"mode": "profile", "key": profile_keys["W"], "with_moe_groups": False}
+            dy_cfg = {"mode": "profile", "key": profile_keys["dY"], "with_moe_groups": False}
+            if preserve_fp8_grid is not None:
+                w_cfg["preserve_fp8_grid"] = preserve_fp8_grid
+            eff_unaligned = bool(moe_unaligned) if moe_unaligned is not None else False
+            eff_dtype = dtype
+        else:
+            eff_M = int(M if M is not None else 512)
+            eff_Cin = int(C_in if C_in is not None else 2048)
+            eff_Cout = int(C_out if C_out is not None else 2048)
+            is_moe = bool(num_experts is not None and num_experts > 0)
+            eff_E = int(num_experts) if is_moe else None
+            eff_unaligned = bool(moe_unaligned) if moe_unaligned is not None else False
+            eff_dtype = dtype
+            if not x_spec:
+                x_cfg = {"mode": "parametric", "dist": "normal", "rms": 0.30, "outlier_pattern": "col"}
+            if not w_spec:
+                w_cfg = {"mode": "parametric", "dist": "normal", "rms": 0.025, "outlier_pattern": "uniform"}
+            if not dy_spec:
+                dy_cfg = {"mode": "parametric", "dist": "student_t", "df": 3.0, "rms": 5.0e-5, "outlier_pattern": "row"}
+
+        if x_spec:
+            x_cfg.update(x_spec)
+        if w_spec:
+            w_cfg.update(w_spec)
+        if dy_spec:
+            dy_cfg.update(dy_spec)
+
+        if (not w_profile_is_out_in) and w_cfg.get("key") and (self.agg or self.per_layer or self.layer_rank_all):
+            try:
+                _, p_w_chk = self.get_profile(str(w_cfg["key"]))
+                sw_chk = p_w_chk.get("canonical_shape") or []
+                if len(sw_chk) >= 2:
+                    wd0, wd1 = int(sw_chk[-2]), int(sw_chk[-1])
+                    if (wd0 == eff_Cout and wd1 == eff_Cin and wd0 != wd1) or (
+                        str((p_w_chk.get("identity") or {}).get("source_format", "")) == "ctlab_manifest"
+                    ):
+                        w_profile_is_out_in = True
+            except KeyError:
+                pass
+
+        x_shape = (eff_M, eff_Cin)
+        dy_shape = (eff_M, eff_Cout)
+        if w_profile_is_out_in:
+            w_gen_shape: Tuple[int, ...] = (eff_E, eff_Cout, eff_Cin) if (is_moe and eff_E) else (eff_Cout, eff_Cin)
+        else:
+            w_gen_shape = (eff_E, eff_Cin, eff_Cout) if (is_moe and eff_E) else (eff_Cin, eff_Cout)
+
+        x_cfg.update({"shape": x_shape, "dtype": eff_dtype, "device": device, "seed": seed, "pack_mxfp8": False, "with_moe_groups": False})
+        w_cfg.update({"shape": w_gen_shape, "dtype": eff_dtype, "device": device, "seed": seed + 101, "pack_mxfp8": False, "with_moe_groups": False})
+        dy_cfg.update({"shape": dy_shape, "dtype": eff_dtype, "device": device, "seed": seed + 202, "pack_mxfp8": False, "with_moe_groups": False})
+
+        X = self.generate_from_spec(x_cfg)["tensor"]
+        W_raw = self.generate_from_spec(w_cfg)["tensor"]
+        dY = self.generate_from_spec(dy_cfg)["tensor"]
+
+        # Align W to requested weight_layout ('in_out' -> [..., C_in, C_out], 'out_in' -> [..., C_out, C_in])
+        need_transpose = (w_profile_is_out_in and weight_layout == "in_out") or (
+            (not w_profile_is_out_in) and weight_layout == "out_in"
+        )
+        W = W_raw.transpose(-2, -1).contiguous() if need_transpose else W_raw.contiguous()
+
+        # Shared MoE group_ends & capacity tail zeroing across X and dY
+        eff_ends: Optional[List[int]] = None
+        group_counts: Optional[List[int]] = None
+        group_list_t: Optional[torch.Tensor] = None
+        capacity_tail = 0
+        if is_moe and eff_E is not None:
+            if group_ends is not None:
+                eff_ends = [max(0, min(eff_M, int(e))) for e in group_ends]
+                if len(eff_ends) != eff_E:
+                    raise ValueError(f"group_ends length {len(eff_ends)} != num_experts {eff_E}")
+                capacity_tail = max(0, eff_M - (eff_ends[-1] if eff_ends else 0))
+            else:
+                eff_ends, capacity_tail = self._synthesize_moe_group_ends(
+                    M=eff_M,
+                    moe_prof=moe_prof,
+                    q_grid=Q_GRID_STRUCT,
+                    seed=seed,
+                    stress_unaligned=eff_unaligned,
+                    num_groups=eff_E,
+                )
+            if eff_ends and eff_ends[-1] < eff_M:
+                X = X.clone()
+                dY = dY.clone()
+                X[eff_ends[-1] :] = 0.0
+                dY[eff_ends[-1] :] = 0.0
+            group_counts = [eff_ends[0]] + [max(0, eff_ends[i] - eff_ends[i - 1]) for i in range(1, len(eff_ends))]
+            group_list_t = torch.tensor(eff_ends, dtype=torch.int64, device=X.device)
+
+        eff_rule = scale_rule or self.default_scale_rule
+        result: Dict[str, Any] = {
+            "mode": "triplet",
+            "label": label,
+            "architecture": "moe" if is_moe else "dense",
+            "dtype": eff_dtype,
+            "weight_layout": weight_layout,
+            "shapes": {"X": list(X.shape), "W": list(W.shape), "dY": list(dY.shape)},
+            "X": X,
+            "W": W,
+            "dY": dY,
+            "group_list": group_list_t,
+            "group_ends": eff_ends,
+            "group_counts": group_counts,
+            "capacity_tail": capacity_tail,
+            "fwd": (X, W),
+            "dgrad": (dY, W),
+            "wgrad": (X, dY),
+        }
+        if profile_keys is not None:
+            result["profile_keys"] = profile_keys
+
+        if compute_ref:
+            result["ref"] = simulate_three_matmul(
+                X,
+                W,
+                dY,
+                group_ends=eff_ends,
+                weight_layout=weight_layout,
+                quant_mode=ref_dtype,
+                fp8_dtype=fp8_dtype,
+                scale_rule=eff_rule,
+            )
+
+        if pack_mxfp8:
+            W_io = W if weight_layout == "in_out" else W.transpose(-2, -1).contiguous()
+            ge_arg = eff_ends if is_moe else None
+            result["mxfp8"] = {
+                "scale_rule": eff_rule,
+                "fp8_dtype": fp8_dtype,
+                "fwd": {
+                    "X": pack_ascend_mxfp8(X, axis=-1, fp8_dtype_name=fp8_dtype, scale_rule=eff_rule),
+                    "W": pack_ascend_mxfp8(W_io, axis=-2, fp8_dtype_name=fp8_dtype, scale_rule=eff_rule),
+                },
+                "dgrad": {
+                    "dY": pack_ascend_mxfp8(dY, axis=-1, fp8_dtype_name=fp8_dtype, scale_rule=eff_rule),
+                    "W": pack_ascend_mxfp8(W_io, axis=-1, fp8_dtype_name=fp8_dtype, scale_rule=eff_rule),
+                },
+                "wgrad": {
+                    "X": pack_ascend_mxfp8(X, axis=-2, fp8_dtype_name=fp8_dtype, scale_rule=eff_rule, group_ends=ge_arg),
+                    "dY": pack_ascend_mxfp8(dY, axis=-2, fp8_dtype_name=fp8_dtype, scale_rule=eff_rule, group_ends=ge_arg),
+                },
+            }
+        return result
+
     def generate_from_spec(self, spec: Dict[str, Any]) -> Dict[str, Any]:
-        """Unified dispatcher accepting a flat config dict (with optional ``preset``, ``mode``, ``dist``, ``key``, etc.)."""
+        """Unified dispatcher accepting a flat config dict (single tensor, 3-MatMul triplet, stress, or cancel_pair)."""
+        raw_preset = spec.get("preset")
+        raw_mode = spec.get("mode")
+        is_triplet = (
+            raw_mode == "triplet"
+            or (raw_preset is not None and str(raw_preset) in TRIPLET_PRESETS)
+            or (spec.get("module") is not None and spec.get("key") is None and raw_mode in (None, "triplet"))
+        )
+        if is_triplet:
+            shape = parse_shape(spec["shape"]) if spec.get("shape") is not None else None
+            m_val = spec.get("M")
+            cin_val = spec.get("C_in")
+            cout_val = spec.get("C_out")
+            ne_val = spec.get("num_experts")
+            if shape is not None:
+                if len(shape) == 3:
+                    m_val = m_val if m_val is not None else shape[0]
+                    cin_val = cin_val if cin_val is not None else shape[1]
+                    cout_val = cout_val if cout_val is not None else shape[2]
+                elif len(shape) == 4:
+                    m_val = m_val if m_val is not None else shape[0]
+                    cin_val = cin_val if cin_val is not None else shape[1]
+                    cout_val = cout_val if cout_val is not None else shape[2]
+                    ne_val = ne_val if ne_val is not None else shape[3]
+                else:
+                    raise ValueError(f"Triplet shape must be (M, C_in, C_out) or (M, C_in, C_out, E), got {shape}")
+            return self.generate_matmul_triplet(
+                preset=str(raw_preset) if raw_preset is not None else None,
+                module=spec.get("module"),
+                precision=spec.get("precision"),
+                step=spec.get("step"),
+                layer=spec.get("layer"),
+                rank=spec.get("rank"),
+                M=int(m_val) if m_val is not None else None,
+                C_in=int(cin_val) if cin_val is not None else None,
+                C_out=int(cout_val) if cout_val is not None else None,
+                num_experts=int(ne_val) if ne_val is not None else None,
+                weight_layout=str(spec.get("weight_layout", "in_out")),
+                dtype=str(spec.get("dtype", "bfloat16")),
+                seed=int(spec.get("seed", 42)),
+                device=str(spec.get("device", "cpu")),
+                x_spec=spec.get("x_spec"),
+                w_spec=spec.get("w_spec"),
+                dy_spec=spec.get("dy_spec"),
+                group_ends=spec.get("group_ends"),
+                moe_unaligned=spec.get("moe_unaligned"),
+                preserve_fp8_grid=spec.get("preserve_fp8_grid"),
+                compute_ref=bool(spec.get("compute_ref", False)),
+                ref_dtype=str(spec.get("ref_dtype", "fp32")),
+                pack_mxfp8=bool(spec.get("pack_mxfp8", False)),
+                fp8_dtype=str(spec.get("fp8_dtype", "float8_e4m3fn")),
+                scale_rule=spec.get("scale_rule"),
+            )
+
         cfg: Dict[str, Any] = {}
-        if spec.get("preset"):
-            cfg.update(get_preset(str(spec["preset"])))
+        if raw_preset:
+            cfg.update(get_preset(str(raw_preset)))
         cfg.update({k: v for k, v in spec.items() if v is not None and k != "preset"})
+        cfg = expand_outlier_pattern(cfg)
         cfg.pop("description", None)
         name = cfg.pop("name", None)
         cfg.pop("export_format", None)
@@ -1090,6 +1725,43 @@ class OperandGenerator:
                 num_groups=int(cfg.get("num_groups", 4)),
             )
 
+        dir_kwargs: Dict[str, Any] = {
+            "col_scale_mode": str(cfg.get("col_scale_mode", "none")),
+            "col_scale_sigma": float(cfg.get("col_scale_sigma", 0.4)),
+            "col_outlier_ratio": float(cfg.get("col_outlier_ratio", 0.02)),
+            "col_outlier_mult": float(cfg.get("col_outlier_mult", 10.0)),
+            "col_bias_std": float(cfg.get("col_bias_std", 0.0)),
+            "col_dc_ratio": float(cfg.get("col_dc_ratio", 0.0)),
+            "col_dc_strength": float(cfg.get("col_dc_strength", 0.92)),
+            "col_dc_sign": str(cfg.get("col_dc_sign", "both")),
+            "periodic_col_stride": int(cfg["periodic_col_stride"]) if cfg.get("periodic_col_stride") is not None else None,
+            "periodic_col_offsets": cfg.get("periodic_col_offsets"),
+            "periodic_col_mult": float(cfg.get("periodic_col_mult", 4.0)),
+            "twin_col_corr": float(cfg.get("twin_col_corr", 0.0)),
+            "row_scale_mode": str(cfg.get("row_scale_mode", "none")),
+            "row_scale_sigma": float(cfg.get("row_scale_sigma", 0.4)),
+            "row_outlier_ratio": float(cfg.get("row_outlier_ratio", 0.02)),
+            "row_outlier_mult": float(cfg.get("row_outlier_mult", 10.0)),
+            "row0_mult": float(cfg.get("row0_mult", 1.0)),
+            "zero_row_ratio": float(cfg.get("zero_row_ratio", 0.0)),
+            "zero_row_contiguous": bool(cfg.get("zero_row_contiguous", True)),
+            "zero_row_mode": cfg.get("zero_row_mode"),
+            "zero_col_ratio": float(cfg.get("zero_col_ratio", 0.0)),
+            "elem_zero_ratio": float(cfg.get("elem_zero_ratio", 0.0)),
+            "block_crest_ratio": float(cfg.get("block_crest_ratio", 0.0)),
+            "block_crest_mult": float(cfg.get("block_crest_mult", 12.0)),
+            "block_crest_axis": int(cfg.get("block_crest_axis", -1)),
+            "isolated_spike_ratio": float(cfg.get("isolated_spike_ratio", 0.0)),
+            "isolated_spike_mult": float(cfg.get("isolated_spike_mult", 10.0)),
+            "isolated_spike_sign": str(cfg.get("isolated_spike_sign", "both")),
+            "outlier_mode": str(cfg.get("outlier_mode", "none")),
+            "outlier_ratio": float(cfg.get("outlier_ratio", 0.001)),
+            "outlier_count": int(cfg["outlier_count"]) if cfg.get("outlier_count") is not None else None,
+            "outlier_mult": float(cfg.get("outlier_mult", 15.0)),
+            "outlier_abs": float(cfg["outlier_abs"]) if cfg.get("outlier_abs") is not None else None,
+            "outlier_sign": str(cfg.get("outlier_sign", "both")),
+        }
+
         if mode == "parametric" or (not cfg.get("key")):
             return self.generate_parametric(
                 shape=shape or (512, 2048),
@@ -1106,35 +1778,14 @@ class OperandGenerator:
                 skew=float(cfg.get("skew", 0.0)),
                 bimodal_sep=float(cfg.get("bimodal_sep", 2.0)),
                 sparsity=float(cfg.get("sparsity", 0.5)),
-                col_scale_mode=str(cfg.get("col_scale_mode", "none")),
-                col_scale_sigma=float(cfg.get("col_scale_sigma", 0.4)),
-                col_outlier_ratio=float(cfg.get("col_outlier_ratio", 0.02)),
-                col_outlier_mult=float(cfg.get("col_outlier_mult", 10.0)),
-                col_bias_std=float(cfg.get("col_bias_std", 0.0)),
-                row_scale_mode=str(cfg.get("row_scale_mode", "none")),
-                row_scale_sigma=float(cfg.get("row_scale_sigma", 0.4)),
-                row_outlier_ratio=float(cfg.get("row_outlier_ratio", 0.02)),
-                row_outlier_mult=float(cfg.get("row_outlier_mult", 10.0)),
-                zero_row_ratio=float(cfg.get("zero_row_ratio", 0.0)),
-                zero_row_contiguous=bool(cfg.get("zero_row_contiguous", True)),
-                zero_col_ratio=float(cfg.get("zero_col_ratio", 0.0)),
-                elem_zero_ratio=float(cfg.get("elem_zero_ratio", 0.0)),
-                block_crest_ratio=float(cfg.get("block_crest_ratio", 0.0)),
-                block_crest_mult=float(cfg.get("block_crest_mult", 12.0)),
-                block_crest_axis=int(cfg.get("block_crest_axis", -1)),
-                outlier_mode=str(cfg.get("outlier_mode", "none")),
-                outlier_ratio=float(cfg.get("outlier_ratio", 0.001)),
-                outlier_count=int(cfg["outlier_count"]) if cfg.get("outlier_count") is not None else None,
-                outlier_mult=float(cfg.get("outlier_mult", 15.0)),
-                outlier_abs=float(cfg["outlier_abs"]) if cfg.get("outlier_abs") is not None else None,
-                outlier_sign=str(cfg.get("outlier_sign", "both")),
                 with_moe_groups=bool(cfg.get("with_moe_groups", False)),
                 num_groups=int(cfg.get("num_groups", 4)),
                 pack_mxfp8=bool(cfg.get("pack_mxfp8", False)),
                 quant_axis=int(cfg.get("quant_axis", -1)),
                 fp8_dtype=str(cfg.get("fp8_dtype", "float8_e4m3fn")),
                 scale_rule=str(cfg.get("scale_rule", self.default_scale_rule)),
-                label=name or (f"preset|{spec['preset']}" if spec.get("preset") else None),
+                label=name or (f"preset|{raw_preset}" if raw_preset else None),
+                **dir_kwargs,
             )
 
         return self.generate(
@@ -1157,28 +1808,7 @@ class OperandGenerator:
             fp8_dtype=str(cfg.get("fp8_dtype", "float8_e4m3fn")),
             scale_rule=cfg.get("scale_rule"),
             with_moe_groups=cfg.get("with_moe_groups"),
-            col_scale_mode=str(cfg.get("col_scale_mode", "none")),
-            col_scale_sigma=float(cfg.get("col_scale_sigma", 0.4)),
-            col_outlier_ratio=float(cfg.get("col_outlier_ratio", 0.02)),
-            col_outlier_mult=float(cfg.get("col_outlier_mult", 10.0)),
-            col_bias_std=float(cfg.get("col_bias_std", 0.0)),
-            row_scale_mode=str(cfg.get("row_scale_mode", "none")),
-            row_scale_sigma=float(cfg.get("row_scale_sigma", 0.4)),
-            row_outlier_ratio=float(cfg.get("row_outlier_ratio", 0.02)),
-            row_outlier_mult=float(cfg.get("row_outlier_mult", 10.0)),
-            zero_row_ratio=float(cfg.get("zero_row_ratio", 0.0)),
-            zero_row_contiguous=bool(cfg.get("zero_row_contiguous", True)),
-            zero_col_ratio=float(cfg.get("zero_col_ratio", 0.0)),
-            elem_zero_ratio=float(cfg.get("elem_zero_ratio", 0.0)),
-            block_crest_ratio=float(cfg.get("block_crest_ratio", 0.0)),
-            block_crest_mult=float(cfg.get("block_crest_mult", 12.0)),
-            block_crest_axis=int(cfg.get("block_crest_axis", -1)),
-            outlier_mode=str(cfg.get("outlier_mode", "none")),
-            outlier_ratio=float(cfg.get("outlier_ratio", 0.001)),
-            outlier_count=int(cfg["outlier_count"]) if cfg.get("outlier_count") is not None else None,
-            outlier_mult=float(cfg.get("outlier_mult", 15.0)),
-            outlier_abs=float(cfg["outlier_abs"]) if cfg.get("outlier_abs") is not None else None,
-            outlier_sign=str(cfg.get("outlier_sign", "both")),
+            **dir_kwargs,
         )
 
     @staticmethod
@@ -1217,6 +1847,170 @@ class OperandGenerator:
         return {"mode": "cancel_pair", "dtype": dtype, "A": A_q, "B": B_q, "ref_fp64": ref_fp64}
 
 
+# ---------------------------------------------------------------------------
+# Ergonomic Top-Level Functional API (in-memory by default, no disk save)
+# ---------------------------------------------------------------------------
+
+_GENERATOR_CACHE: Dict[Tuple[str, float], OperandGenerator] = {}
+_EMPTY_GENERATOR: Optional[OperandGenerator] = None
+
+
+def _get_cached_generator(profiles: Optional[str] = None) -> OperandGenerator:
+    global _EMPTY_GENERATOR
+    if not profiles:
+        if _EMPTY_GENERATOR is None:
+            _EMPTY_GENERATOR = OperandGenerator(None)
+        return _EMPTY_GENERATOR
+    abs_p = os.path.abspath(profiles)
+    if not os.path.isfile(abs_p):
+        raise FileNotFoundError(f"profiles.json not found: {abs_p}")
+    mtime = os.path.getmtime(abs_p)
+    cache_key = (abs_p, mtime)
+    if cache_key not in _GENERATOR_CACHE:
+        _GENERATOR_CACHE[cache_key] = OperandGenerator(abs_p)
+    return _GENERATOR_CACHE[cache_key]
+
+
+def gen_data(
+    preset: Optional[str] = None,
+    *,
+    mode: Optional[str] = None,
+    profiles: Optional[str] = None,
+    key: Optional[str] = None,
+    module: Optional[str] = None,
+    shape: Optional[Sequence[int] | str] = None,
+    dtype: str = "bfloat16",
+    seed: int = 42,
+    device: str = "cpu",
+    return_bundle: Optional[bool] = None,
+    out: Optional[str] = None,
+    export_format: str = "pt",
+    **kwargs: Any,
+) -> Any:
+    """Generate synthetic LLM operand(s) directly in memory without saving to disk (unless ``out`` is given).
+
+    Returns:
+      - **Single tensor** (default): returns ``torch.Tensor`` directly when ``return_bundle`` is ``None``/``False``
+        (pass ``return_bundle=True`` or ``pack_mxfp8=True`` / ``with_moe_groups=True`` to receive the full metadata dict).
+      - **Coherent 3-MatMul triplet** (when ``mode="triplet"``, ``preset`` in ``TRIPLET_PRESETS``, or ``module=...``):
+        returns ``{"X", "W", "dY", "group_list", "group_ends", "fwd", "dgrad", "wgrad", ...}`` directly in memory.
+      - **Cancellation pair** (``mode="cancel_pair"`` or ``preset="cancel_pair"``):
+        returns ``{"A", "B", "ref_fp64", ...}``.
+
+    Examples::
+
+        # Single tensor -> returns torch.Tensor directly (no file saved)
+        x = gen_data(preset="kimi_down_act", shape=(1024, 3072))
+        g = gen_data(dist="student_t", shape=(512, 2048), rms=1e-4, outlier_pattern="row")
+        a = gen_data(profiles="profiles.json", key="attn.wq_a|activation|forward")
+
+        # Coherent 3-MatMul triplet (Fwd / dgrad / wgrad) -> returns dict of tensors
+        pkg = gen_data(preset="kimi_l92_fallback_triplet", M=1024, compute_ref=True)
+        X, W, dY, group_list = pkg["X"], pkg["W"], pkg["dY"], pkg["group_list"]
+    """
+    gen = _get_cached_generator(profiles)
+    spec: Dict[str, Any] = dict(kwargs)
+    if preset is not None:
+        spec["preset"] = preset
+    if mode is not None:
+        spec["mode"] = mode
+    if key is not None:
+        spec["key"] = key
+    if module is not None:
+        spec["module"] = module
+    if shape is not None:
+        spec["shape"] = [shape] if isinstance(shape, str) else list(shape)
+    spec["dtype"] = dtype
+    spec["seed"] = seed
+    spec["device"] = device
+
+    explicit_pack = bool(kwargs.get("pack_mxfp8", False))
+    explicit_moe = bool(kwargs.get("with_moe_groups", False))
+    is_multi = (
+        mode in ("triplet", "cancel_pair")
+        or (preset is not None and (str(preset) in TRIPLET_PRESETS or str(preset) == "cancel_pair"))
+        or (module is not None and key is None)
+    )
+    # Avoid wasted MXFP8 packing on stress presets if caller wants a plain Tensor directly
+    if (not is_multi) and (return_bundle is not True) and (not explicit_pack):
+        spec.setdefault("pack_mxfp8", False)
+
+    bundle = gen.generate_from_spec(spec)
+    if out is not None:
+        _export_bundle(bundle, out, export_format=export_format)
+
+    if is_multi or "tensor" not in bundle:
+        return bundle
+    if return_bundle is True or (return_bundle is None and (explicit_pack or explicit_moe)):
+        return bundle
+    return bundle["tensor"]
+
+
+def gen_matmul_data(
+    preset: Optional[str] = None,
+    *,
+    profiles: Optional[str] = None,
+    module: Optional[str] = None,
+    precision: Optional[str] = None,
+    step: Optional[int | str] = None,
+    layer: Optional[int | str] = None,
+    rank: Optional[int | str] = None,
+    M: Optional[int] = None,
+    C_in: Optional[int] = None,
+    C_out: Optional[int] = None,
+    num_experts: Optional[int] = None,
+    weight_layout: str = "in_out",
+    dtype: str = "bfloat16",
+    seed: int = 42,
+    device: str = "cpu",
+    x_spec: Optional[Dict[str, Any]] = None,
+    w_spec: Optional[Dict[str, Any]] = None,
+    dy_spec: Optional[Dict[str, Any]] = None,
+    group_ends: Optional[Sequence[int]] = None,
+    moe_unaligned: Optional[bool] = None,
+    preserve_fp8_grid: Optional[bool] = None,
+    compute_ref: bool = False,
+    ref_dtype: str = "fp32",
+    pack_mxfp8: bool = False,
+    fp8_dtype: str = "float8_e4m3fn",
+    scale_rule: Optional[str] = None,
+    out: Optional[str] = None,
+    export_format: str = "pt",
+) -> Dict[str, Any]:
+    """Generate a coherent 3-MatMul ``(X, W, dY, group_list)`` bundle in memory for ``Fwd / dgrad / wgrad``."""
+    gen = _get_cached_generator(profiles)
+    bundle = gen.generate_matmul_triplet(
+        preset=preset,
+        module=module,
+        precision=precision,
+        step=step,
+        layer=layer,
+        rank=rank,
+        M=M,
+        C_in=C_in,
+        C_out=C_out,
+        num_experts=num_experts,
+        weight_layout=weight_layout,
+        dtype=dtype,
+        seed=seed,
+        device=device,
+        x_spec=x_spec,
+        w_spec=w_spec,
+        dy_spec=dy_spec,
+        group_ends=group_ends,
+        moe_unaligned=moe_unaligned,
+        preserve_fp8_grid=preserve_fp8_grid,
+        compute_ref=compute_ref,
+        ref_dtype=ref_dtype,
+        pack_mxfp8=pack_mxfp8,
+        fp8_dtype=fp8_dtype,
+        scale_rule=scale_rule,
+    )
+    if out is not None:
+        _export_bundle(bundle, out, export_format=export_format)
+    return bundle
+
+
 def _export_bundle(bundle: Dict[str, Any], out_path: str, export_format: str = "pt") -> str:
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     if export_format == "npy":
@@ -1224,6 +2018,15 @@ def _export_bundle(bundle: Dict[str, Any], out_path: str, export_format: str = "
             save_torch_as_npy(bundle["tensor"], out_path)
             return out_path
         stem = out_path[:-4] if out_path.endswith(".npy") else out_path
+        if bundle.get("mode") == "triplet":
+            for k in ("X", "W", "dY"):
+                save_torch_as_npy(bundle[k], f"{stem}_{k}.npy")
+            if bundle.get("group_list") is not None:
+                save_torch_as_npy(bundle["group_list"], f"{stem}_group_list.npy")
+            if isinstance(bundle.get("ref"), dict):
+                for rk, rv in bundle["ref"].items():
+                    save_torch_as_npy(rv, f"{stem}_ref_{rk}.npy")
+            return f"{stem}_X.npy"
         for k in ("A", "B", "ref_fp64"):
             if k in bundle:
                 save_torch_as_npy(bundle[k], f"{stem}_{k}.npy")
@@ -1265,7 +2068,7 @@ def run_batch_config(config_path: str, default_profiles: Optional[str] = None, o
             "file": saved_path,
             "mode": bundle.get("mode"),
             "dtype": bundle.get("dtype"),
-            "key": bundle.get("key", case_name),
+            "key": bundle.get("key", bundle.get("label", case_name)),
         }
         if "tensor" in bundle:
             t = bundle["tensor"].float()
@@ -1278,6 +2081,13 @@ def run_batch_config(config_path: str, default_profiles: Optional[str] = None, o
             if t.ndim >= 2:
                 entry["mxfp8_sqnr_neg2_db"] = eval_mxfp8_axis_metrics(t, axis=-2, group_ends=bundle.get("group_ends"))["sqnr_db"]
             entry["group_ends"] = bundle.get("group_ends")
+        elif bundle.get("mode") == "triplet":
+            entry["architecture"] = bundle.get("architecture")
+            entry["shapes"] = bundle["shapes"]
+            entry["group_ends"] = bundle.get("group_ends")
+            entry["X_rms"] = round(float(safe_rms(bundle["X"]).item()), 8)
+            entry["W_rms"] = round(float(safe_rms(bundle["W"]).item()), 8)
+            entry["dY_rms"] = round(float(safe_rms(bundle["dY"]).item()), 8)
         else:
             entry["A_shape"] = list(bundle["A"].shape)
             entry["B_shape"] = list(bundle["B"].shape)
@@ -1300,19 +2110,34 @@ def run_batch_config(config_path: str, default_profiles: Optional[str] = None, o
 
 
 def main(argv: Optional[List[str]] = None) -> None:
+    all_preset_names = sorted(set(list_presets()) | set(list_triplet_presets()))
     ap = argparse.ArgumentParser(
-        description="Generate synthetic BF16/FP16/FP32/MXFP8 LLM operands (profile, parametric, preset, stress, or batch config)."
+        description="Generate synthetic BF16/FP16/FP32/MXFP8 LLM operands or coherent 3-MatMul triplets (in-memory unless --out is passed)."
     )
     # Batch / listing / profile args
     ap.add_argument("--config", default=None, help="JSON or YAML batch suite config file")
     ap.add_argument("--profiles", default=os.environ.get("LLM_PROFILES", "./output/profiles.json"), help="Path to profiles.json")
     ap.add_argument("--list", action="store_true", help="List layer_all profile keys in --profiles")
     ap.add_argument("--list-layers", action="store_true", help="List layer_XX|rank_all profile keys in --profiles")
-    ap.add_argument("--list-presets", action="store_true", help="List built-in presets and exit")
-    ap.add_argument("--preset", default=None, choices=list_presets(), help="Use a curated built-in preset (overridable by flags)")
-    ap.add_argument("--mode", default=None, choices=["profile", "realistic", "parametric", "stress", "cancel_pair"])
+    ap.add_argument("--list-presets", action="store_true", help="List built-in single-tensor & 3-MatMul triplet presets and exit")
+    ap.add_argument("--list-triplet-presets", action="store_true", help="List built-in 3-MatMul triplet presets and exit")
+    ap.add_argument("--preset", default=None, choices=all_preset_names, help="Curated single-tensor or 3-MatMul triplet preset")
+    ap.add_argument("--mode", default=None, choices=["profile", "realistic", "parametric", "triplet", "stress", "cancel_pair"])
     ap.add_argument("--key", default=None, help="Profile key (exact, unique substring, or 'random')")
     ap.add_argument("--key-filter", default=None, help="Substring filter when --key random")
+
+    # 3-MatMul triplet options
+    ap.add_argument("--module", default=None, help="[triplet] Profile module name (e.g. ffn.experts.down_proj)")
+    ap.add_argument("--precision", default=None, help="[triplet] Profile precision filter (e.g. bf16, fp32)")
+    ap.add_argument("--step", default=None, help="[triplet] Profile step filter (e.g. 30, 185)")
+    ap.add_argument("--layer", default=None, help="[triplet] Profile layer filter (e.g. 0, 1, 92)")
+    ap.add_argument("--M", type=int, default=None, help="[triplet] Token count M")
+    ap.add_argument("--C-in", dest="C_in", type=int, default=None, help="[triplet] Input channel dim C_in")
+    ap.add_argument("--C-out", dest="C_out", type=int, default=None, help="[triplet] Output channel dim C_out")
+    ap.add_argument("--num-experts", type=int, default=None, help="[triplet] Expert count E (0=dense, >0=MoE)")
+    ap.add_argument("--weight-layout", default="in_out", choices=["in_out", "out_in"], help="[triplet] W shape [C_in,C_out] vs [C_out,C_in]")
+    ap.add_argument("--moe-unaligned", action="store_true", help="[triplet] Force adversarial non-32/64 MoE group lengths")
+    ap.add_argument("--compute-ref", action="store_true", help="[triplet] Also compute FP32/FP64 Fwd/dgrad/wgrad golden reference")
 
     # Core shape & precision
     ap.add_argument("--shape", nargs="+", default=None, help="Target shape, e.g. '4096 2304' or '4096,2304'")
@@ -1322,6 +2147,7 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     # Parametric distribution controls
     ap.add_argument("--dist", default=None, choices=BASE_DISTRIBUTIONS, help="Base parametric distribution")
+    ap.add_argument("--outlier-pattern", default=None, choices=OUTLIER_PATTERNS, help="Unified 5-type outlier pattern (col/row/dual/isolated/uniform)")
     ap.add_argument("--mean", type=float, default=None)
     ap.add_argument("--std", type=float, default=None)
     ap.add_argument("--rms", type=float, default=None, help="Optional target RMS rescaling")
@@ -1339,23 +2165,35 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--no-calibrate-marginal", action="store_true", help="Disable Empirical Copula calibration")
     ap.add_argument("--no-preserve-fp8-grid", action="store_true", help="Disable FP8-grid checkpoint residual synthesis")
 
-    # Directional row / column / block structure controls
+    # Directional row / column / architectural / isolated-spike controls
     ap.add_argument("--col-scale-mode", default=None, choices=["none", "lognormal", "pareto", "outlier_cols", "gradient"])
     ap.add_argument("--col-scale-sigma", type=float, default=None)
     ap.add_argument("--col-outlier-ratio", type=float, default=None)
     ap.add_argument("--col-outlier-mult", type=float, default=None)
     ap.add_argument("--col-bias-std", type=float, default=None)
+    ap.add_argument("--col-dc-ratio", type=float, default=None, help="Fraction of columns with strong same-sign DC bias")
+    ap.add_argument("--col-dc-strength", type=float, default=None, help="Target |mean|/rms for DC-biased columns (0..0.99)")
+    ap.add_argument("--col-dc-sign", default=None, choices=["both", "pos", "neg"])
+    ap.add_argument("--periodic-col-stride", type=int, default=None, help="RoPE/head periodic column stride (e.g. 256)")
+    ap.add_argument("--periodic-col-offsets", nargs="+", type=int, default=None, help="Offsets inside periodic stride (e.g. 192 193)")
+    ap.add_argument("--periodic-col-mult", type=float, default=None, help="Scale multiplier at periodic column offsets")
+    ap.add_argument("--twin-col-corr", type=float, default=None, help="SwiGLU +H front/back column scale correlation (0..0.99)")
     ap.add_argument("--row-scale-mode", default=None, choices=["none", "lognormal", "pareto", "outlier_rows", "first_row_burst", "gradient"])
     ap.add_argument("--row-scale-sigma", type=float, default=None)
     ap.add_argument("--row-outlier-ratio", type=float, default=None)
     ap.add_argument("--row-outlier-mult", type=float, default=None)
+    ap.add_argument("--row0-mult", type=float, default=None, help="Explicit Token-0 first-row burst multiplier")
     ap.add_argument("--zero-row-ratio", type=float, default=None)
+    ap.add_argument("--zero-row-mode", default=None, choices=["tail", "head", "bands", "scattered"])
     ap.add_argument("--zero-row-scattered", action="store_true", help="Scatter zero rows randomly instead of contiguous block")
     ap.add_argument("--zero-col-ratio", type=float, default=None)
     ap.add_argument("--elem-zero-ratio", type=float, default=None)
     ap.add_argument("--block-crest-ratio", type=float, default=None)
     ap.add_argument("--block-crest-mult", type=float, default=None)
     ap.add_argument("--block-crest-axis", type=int, default=None)
+    ap.add_argument("--isolated-spike-ratio", type=float, default=None, help="Fraction of isolated random 2D extreme spikes")
+    ap.add_argument("--isolated-spike-mult", type=float, default=None, help="Amplitude multiplier (x RMS) of isolated spikes")
+    ap.add_argument("--isolated-spike-sign", default=None, choices=["both", "pos", "neg"])
 
     # Fine-grained outlier injection
     ap.add_argument("--outlier-mode", default=None, choices=["none", "element", "row", "col", "block_head", "block_random"])
@@ -1378,12 +2216,21 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--fp8-dtype", default="float8_e4m3fn", choices=["float8_e4m3fn", "float8_e5m2"])
     ap.add_argument("--scale-rule", default=None, choices=["ocp_floor", "ceil"])
     ap.add_argument("--export-format", default="pt", choices=["pt", "npy"])
-    ap.add_argument("--out", default=None, help="Output file path (.pt or .npy), or output dir when using --config")
+    ap.add_argument("--out", default=None, help="Optional output file path (.pt or .npy); omitted = in-memory dry run")
     args = ap.parse_args(argv)
 
+    if args.list_triplet_presets:
+        for name in list_triplet_presets():
+            print(f"{name:28s} | {TRIPLET_PRESETS[name]['description']}")
+        return
+
     if args.list_presets:
+        print("=== Single-Tensor Presets ===")
         for name in list_presets():
-            print(f"{name:24s} | {PRESETS[name]['description']}")
+            print(f"{name:28s} | {PRESETS[name]['description']}")
+        print("\n=== 3-MatMul (Fwd/dgrad/wgrad) Triplet Presets ===")
+        for name in list_triplet_presets():
+            print(f"{name:28s} | {TRIPLET_PRESETS[name]['description']}")
         return
 
     if args.config:
@@ -1402,11 +2249,21 @@ def main(argv: Optional[List[str]] = None) -> None:
         "mode": args.mode,
         "key": args.key,
         "key_filter": args.key_filter,
+        "module": args.module,
+        "precision": args.precision,
+        "step": args.step,
+        "layer": args.layer,
+        "M": args.M,
+        "C_in": args.C_in,
+        "C_out": args.C_out,
+        "num_experts": args.num_experts,
+        "weight_layout": args.weight_layout,
         "shape": args.shape,
         "dtype": args.dtype,
         "device": args.device,
         "seed": args.seed,
         "dist": args.dist,
+        "outlier_pattern": args.outlier_pattern,
         "mean": args.mean,
         "std": args.std,
         "rms": args.rms,
@@ -1424,16 +2281,28 @@ def main(argv: Optional[List[str]] = None) -> None:
         "col_outlier_ratio": args.col_outlier_ratio,
         "col_outlier_mult": args.col_outlier_mult,
         "col_bias_std": args.col_bias_std,
+        "col_dc_ratio": args.col_dc_ratio,
+        "col_dc_strength": args.col_dc_strength,
+        "col_dc_sign": args.col_dc_sign,
+        "periodic_col_stride": args.periodic_col_stride,
+        "periodic_col_offsets": args.periodic_col_offsets,
+        "periodic_col_mult": args.periodic_col_mult,
+        "twin_col_corr": args.twin_col_corr,
         "row_scale_mode": args.row_scale_mode,
         "row_scale_sigma": args.row_scale_sigma,
         "row_outlier_ratio": args.row_outlier_ratio,
         "row_outlier_mult": args.row_outlier_mult,
+        "row0_mult": args.row0_mult,
         "zero_row_ratio": args.zero_row_ratio,
+        "zero_row_mode": args.zero_row_mode,
         "zero_col_ratio": args.zero_col_ratio,
         "elem_zero_ratio": args.elem_zero_ratio,
         "block_crest_ratio": args.block_crest_ratio,
         "block_crest_mult": args.block_crest_mult,
         "block_crest_axis": args.block_crest_axis,
+        "isolated_spike_ratio": args.isolated_spike_ratio,
+        "isolated_spike_mult": args.isolated_spike_mult,
+        "isolated_spike_sign": args.isolated_spike_sign,
         "outlier_mode": args.outlier_mode,
         "outlier_ratio": args.outlier_ratio,
         "outlier_count": args.outlier_count,
@@ -1454,14 +2323,34 @@ def main(argv: Optional[List[str]] = None) -> None:
         spec["zero_row_contiguous"] = False
     if args.with_moe_groups:
         spec["with_moe_groups"] = True
+    if args.moe_unaligned:
+        spec["moe_unaligned"] = True
+    if args.compute_ref:
+        spec["compute_ref"] = True
     if args.pack_mxfp8:
         spec["pack_mxfp8"] = True
 
-    needs_profiles = bool(args.key)
+    needs_profiles = bool(args.key) or (bool(args.module) and not args.preset)
     gen = OperandGenerator(args.profiles if needs_profiles else None)
     bundle = gen.generate_from_spec(spec)
 
-    if bundle.get("mode") == "cancel_pair":
+    if bundle.get("mode") == "triplet":
+        print(
+            f"[gen_data] triplet={bundle['label']} arch={bundle['architecture']} dtype={bundle['dtype']} "
+            f"X={bundle['shapes']['X']} W={bundle['shapes']['W']} dY={bundle['shapes']['dY']} "
+            f"group_ends={bundle['group_ends']}"
+        )
+        print(
+            f"  RMS: X={safe_rms(bundle['X']).item():.4e}, W={safe_rms(bundle['W']).item():.4e}, "
+            f"dY={safe_rms(bundle['dY']).item():.4e}"
+        )
+        if "ref" in bundle:
+            r = bundle["ref"]
+            print(
+                f"  ref: Y_rms={safe_rms(r['Y']).item():.4e}, dX_rms={safe_rms(r['dX']).item():.4e}, "
+                f"dW_rms={safe_rms(r['dW']).item():.4e}"
+            )
+    elif bundle.get("mode") == "cancel_pair":
         print(
             f"[gen_data] cancel_pair A={list(bundle['A'].shape)}, B={list(bundle['B'].shape)}, "
             f"dtype={bundle['dtype']}, ref_rms={bundle['ref_fp64'].pow(2).mean().sqrt().item():.4e}"

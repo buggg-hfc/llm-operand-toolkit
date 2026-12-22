@@ -145,48 +145,66 @@ python3 scripts/compare_models.py \
 - `./output/dpsk_vs_qwen/cross_model_comparison.html`（离线交互式可视化对比图，浏览器直接打开）
 - `./output/dpsk_vs_qwen/cross_model_comparison.json`（完整指标 JSON）
 
-### 4. 生成自定义分布 / 方向特征 / Outlier / 预置模式数据
+### 4. 生成数据：Python `gen_data()`（默认内存返回 Tensor，不落盘）与命令行
 
-```bash
-# 查看全部 18 种内置预置模式
-python3 scripts/gen_data.py --list-presets
+#### (A) Python API（推荐：默认不保存文件，直接返回 Tensor / 3-MatMul 成套字典）
 
-# 1) 基于 DeepSeek 真实分布随机抽样 + 叠加自定义列离群值（输出 BF16）
-python3 scripts/gen_data.py \
-    --profiles ./output/dsv41/profiles.json \
-    --key random --key-filter "bf16|step_0030|layer_all|" \
-    --shape 1024,2048 --dtype bfloat16 \
-    --outlier-mode col --outlier-count 8 --outlier-mult 15.0 \
-    --out ./output/dpsk_rand_col_outlier.pt
+```python
+from llm_operand_toolkit import gen_data, gen_matmul_data
 
-# 2) 纯参数化：重尾偏态分布 + 固定离群列 + 末层 30% 连续零行 + 块首尖刺 + Ascend MXFP8 打包
-python3 scripts/gen_data.py \
-    --mode parametric --dist skew_normal --skew 5.0 --df 3.0 --rms 0.2 \
-    --shape 1024,2304 --dtype bfloat16 \
-    --col-scale-mode outlier_cols --col-outlier-ratio 0.02 --col-outlier-mult 18.0 \
-    --zero-row-ratio 0.30 \
-    --outlier-mode block_head --outlier-ratio 0.1 --outlier-mult 25.0 --outlier-sign pos \
-    --pack-mxfp8 --quant-axis -1 \
-    --out ./output/custom_directional.pt
+# 1) 单个张量：默认直接返回 torch.Tensor（不保存文件）
+x = gen_data(preset="kimi_down_act", shape=(2048, 3072), dtype="bfloat16")
+g = gen_data(preset="kimi_l92_grad", shape=(2048, 3584), dtype="bfloat16")
+u = gen_data(dist="student_t", shape=(512, 2048), rms=1e-4, outlier_pattern="row")
+a = gen_data(profiles="./output/dsv41/profiles.json", key="attn.wq_a|activation|forward")
 
-# 3) 一键使用预置模式（支持覆盖任意参数，无需 profiles.json）
-python3 scripts/gen_data.py --preset dpsk_swiglu_act --shape 2048,2304 --dtype bfloat16 --out ./output/swiglu.pt
-python3 scripts/gen_data.py --preset qwen_attn_act --shape 512,2048 --export-format npy --out ./output/qwen_act.npy
-python3 scripts/gen_data.py --preset bf16_edge --shape 512,1024 --dtype bfloat16 --out ./output/bf16_edge.pt
-python3 scripts/gen_data.py --preset moe_unaligned_groups --shape 512,2304 --pack-mxfp8 --quant-axis 0 --out ./output/moe.pt
+# 2) 成套 3-MatMul（Fwd / dgrad / wgrad）：直接返回 (X, W, dY, group_list) 字典
+pkg = gen_data(preset="kimi_l92_fallback_triplet", M=1024, compute_ref=True)
+X, W, dY, group_list = pkg["X"], pkg["W"], pkg["dY"], pkg["group_list"]
+Y_ref, dX_ref, dW_ref = pkg["ref"]["Y"], pkg["ref"]["dX"], pkg["ref"]["dW"]
 
-# 4) 使用 JSON / YAML 配置文件一键批量生成整套测试集
-python3 scripts/gen_data.py --config configs/sample_suite.json --out ./output/my_suite
-python3 scripts/gen_data.py --config configs/sample_suite.yaml --out ./output/my_suite
+# 3) 基于任意模型 profiles.json（DeepSeek / Qwen / Kimi）成套生成
+pkg_prof = gen_matmul_data(
+    profiles="./output/dsv41/profiles.json",
+    module="ffn.experts.down_proj",
+    precision="bf16",
+    step=30,
+    M=1024,
+    pack_mxfp8=True,   # 同时附带 3 次 MatMul 全部 6 路精确收缩轴的 Ascend MXFP8 打包
+)
+
+# 4) 如需落盘，显式传 out=... 即可
+x_saved = gen_data(preset="kimi_down_act", out="./output/kimi_down_act.pt")
 ```
 
-### 5. 运行单元测试与闭环验收
+#### (B) 命令行（同样默认不落盘，仅在传 `--out` 时保存）
+
+```bash
+# 查看全部 30 种单张量预设 + 8 种 3-MatMul 成套预设
+python3 scripts/gen_data.py --list-presets
+
+# 1) 生成 Kimi-K3 / DeepSeek / Qwen 3-MatMul 成套张量（带 FP32 黄金参考）
+python3 scripts/gen_data.py --preset kimi_l92_fallback_triplet --M 1024 --compute-ref
+python3 scripts/gen_data.py --mode triplet --profiles ./output/dsv41/profiles.json --module ffn.experts.down_proj --precision bf16 --step 30 --M 1024
+
+# 2) 按统一 5 类离群模式（col / row / dual / isolated / uniform）或架构特征自定义生成
+python3 scripts/gen_data.py --mode parametric --dist student_t --rms 5e-5 --shape 1024,2048 --outlier-pattern row
+python3 scripts/gen_data.py --preset dpsk_wqb_wt --shape 1280,4096   # RoPE 每 256 维周期列
+python3 scripts/gen_data.py --preset dpsk_wqb_act --shape 512,1280   # 同号直流偏置列
+
+# 3) 使用 JSON / YAML 配置文件一键批量生成整套测试集
+python3 scripts/gen_data.py --config configs/sample_suite.json --out ./output/my_suite
+```
+
+### 5. 运行单元测试与 4 级闭环验收（兼容 DeepSeek / Qwen / Kimi-K3）
 
 ```bash
 # 运行单元测试
 pytest -v
 
-# 对真实 dump 做闭环验收（兼容 DeepSeek .pt 与 Qwen .npy）
+# 4 级闭环验收：L1 分布 + L2 2D 空间归因 + L3 BF16/MXFP8 量化 + L4 端到端 3-MatMul 误差对齐
 python3 scripts/validate_gen.py --profiles ./output/dsv41/profiles.json --filter "bf16|step_0030|layer_00|" --device cuda
 python3 scripts/validate_gen.py --profiles ./output/qwen25_3b/profiles.json --filter "fp32|step_0000|layer_00|" --device cuda
+python3 scripts/validate_gen.py --profiles ./output/kimi_k3/profiles.json --filter "bf16|step_0185|" --device cuda
 ```
+

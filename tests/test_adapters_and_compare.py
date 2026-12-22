@@ -724,12 +724,76 @@ def test_ppt_section_figs_slice_extraction(tmp_path: Path) -> None:
     assert mm[0]["sides_sqnr"][1] == 69.8 and mm[0]["sides_sqnr"][3] == 70.0
 
 
+def test_v3_presets_triplets_and_outlier_patterns() -> None:
+    import pytest
 
+    import llm_operand_toolkit as lot
+    from llm_operand_toolkit.presets import (
+        OUTLIER_PATTERNS,
+        PRESETS,
+        TRIPLET_PRESETS,
+        expand_outlier_pattern,
+        get_preset,
+        get_triplet_preset,
+        list_presets,
+        list_triplet_presets,
+    )
 
+    assert lot.__version__ == "3.0.0"
+    assert set(OUTLIER_PATTERNS) == {"col", "row", "dual", "isolated", "uniform"}
+    assert len(TRIPLET_PRESETS) == len(list_triplet_presets()) == 8
 
+    # New Kimi-K3, DeepSeek spatial, and 5-type presets must exist
+    for expected in (
+        "kimi_down_act",
+        "kimi_down_grad",
+        "kimi_l92_grad",
+        "kimi_down_wt",
+        "dpsk_wqb_act",
+        "dpsk_wqb_wt",
+        "dpsk_gate_up_grad",
+        "pattern_col_outlier",
+        "pattern_row_outlier",
+        "pattern_dual_outlier",
+        "pattern_isolated_spike",
+        "pattern_uniform",
+    ):
+        assert expected in PRESETS
+        p = get_preset(expected)
+        assert p.get("description")
+        assert p.get("shape")
 
+    # No name overlap between single-tensor and triplet presets
+    assert set(list_presets()).isdisjoint(set(list_triplet_presets()))
+    assert len(list_triplet_presets()) == 8
 
+    for tname in list_triplet_presets():
+        tp = get_triplet_preset(tname)
+        assert tp["architecture"] in ("dense", "moe")
+        assert tp["default_M"] > 0 and tp["default_C_in"] > 0 and tp["default_C_out"] > 0
+        if tp["architecture"] == "moe":
+            assert tp["default_E"] and tp["default_E"] >= 1
+        for sub_key in ("X_spec", "W_spec", "dY_spec"):
+            sub = tp[sub_key]
+            assert isinstance(sub, dict)
+            if "preset" in sub:
+                assert sub["preset"] in PRESETS
 
+    # expand_outlier_pattern expands defaults without overwriting caller overrides
+    c_col = expand_outlier_pattern({"outlier_pattern": "col", "col_outlier_mult": 42.0})
+    assert "outlier_pattern" not in c_col
+    assert c_col["col_scale_mode"] == "outlier_cols"
+    assert c_col["col_outlier_mult"] == 42.0
 
+    c_iso = expand_outlier_pattern({"outlier_pattern": "isolated"})
+    assert c_iso["isolated_spike_ratio"] > 0.0 and c_iso["isolated_spike_mult"] > 5.0
 
+    c_row = expand_outlier_pattern({"outlier_pattern": "row"})
+    assert c_row["row0_mult"] >= 5.0 and c_row["zero_row_mode"] == "scattered"
+
+    c_dual = expand_outlier_pattern({"outlier_pattern": "dual"})
+    assert c_dual["col_scale_mode"] == "outlier_cols" and c_dual["row_scale_mode"] == "outlier_rows"
+
+    with pytest.raises(ValueError):
+        expand_outlier_pattern({"outlier_pattern": "nonexistent_mode"})
 

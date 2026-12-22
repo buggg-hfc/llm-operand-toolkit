@@ -1,12 +1,13 @@
-"""Curated preset library & distribution definitions for configurable LLM operand synthesis.
+"""Curated preset library & distribution definitions for configurable LLM operand & 3-MatMul triplet synthesis.
 
-Presets span:
-  - DeepSeek V4.1 measured numerical archetypes (SwiGLU positive-skew heavy tail, tiny-RMS MoE grad,
-    32K-dim channel-disparate grad, attention activation)
-  - Qwen2.5 Dense SFT archetypes (GQA attention activation, wide SwiGLU activation, prompt-masked SFT grad)
-  - Directional structural stress patterns (fixed channel outliers, attention-sink token-0 burst, sparse/zero masks)
-  - BF16 & MXFP8 hardware boundary test suites (BF16 subnormal/RNE/overflow edges, E8M0 clipping boundary,
-    high block-32 crest, zero/subnormal cliff, MoE unaligned groups, MatMul catastrophic cancellation)
+Covers:
+  - DeepSeek V4.1 measured numerical & spatial archetypes (SwiGLU positive-skew heavy tail, tiny-RMS MoE grad,
+    DC-consistent MLA ``wq_b`` activation, RoPE stride-256 periodic ``wq_b`` weight, SwiGLU ``+H`` twin-col grad)
+  - Qwen2.5-3B Dense SFT archetypes (GQA attention activation, 92.8x SwiGLU activation, 178.7x massive gate, SFT grad)
+  - Kimi-K3 93L MoE archetypes (93.9%-isolated symmetric ``down_proj`` activation, standard MXFP8 layer grad,
+    Layer-92 ``5.5e-7`` BF16-fallback trigger grad with 26.6% scattered zero rows & 12.8x Row-0 burst)
+  - Unified 5-type spatial outlier patterns (``col`` / ``row`` / ``dual`` / ``isolated`` / ``uniform``)
+  - BF16 & MXFP8 hardware boundary stress suites + 8 coherent 3-MatMul (``Fwd`` / ``dgrad`` / ``wgrad``) layer triplets
 """
 
 from __future__ import annotations
@@ -27,10 +28,18 @@ BASE_DISTRIBUTIONS: List[str] = [
     "constant",
 ]
 
+OUTLIER_PATTERNS: List[str] = [
+    "col",
+    "row",
+    "dual",
+    "isolated",
+    "uniform",
+]
+
 PRESETS: Dict[str, Dict[str, Any]] = {
-    # --- DeepSeek V4.1 inspired archetypes (work standalone without profiles.json) ---
+    # --- DeepSeek V4.1 measured archetypes (work standalone without profiles.json) ---
     "dpsk_swiglu_act": {
-        "description": "DeepSeek SwiGLU down_proj activation: strong positive skew, ultra-heavy tail, fixed outlier channels",
+        "description": "DeepSeek SwiGLU down_proj activation: strong positive skew, isolated + fixed outlier channels",
         "mode": "parametric",
         "dist": "skew_normal",
         "shape": [1024, 2304],
@@ -41,10 +50,9 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "col_scale_mode": "outlier_cols",
         "col_outlier_ratio": 0.015,
         "col_outlier_mult": 16.0,
-        "outlier_mode": "element",
-        "outlier_ratio": 0.0005,
-        "outlier_mult": 45.0,
-        "outlier_sign": "pos",
+        "isolated_spike_ratio": 0.0006,
+        "isolated_spike_mult": 40.0,
+        "isolated_spike_sign": "pos",
     },
     "dpsk_moe_grad": {
         "description": "DeepSeek gate_up_proj activation_grad: tiny RMS (~3e-6), near-sqrt(32) wgrad Crest, zero-flush stress",
@@ -59,12 +67,57 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "row_scale_mode": "outlier_rows",
         "row_outlier_ratio": 0.03,
         "row_outlier_mult": 20.0,
+        "row0_mult": 3.7,
         "block_crest_ratio": 0.25,
         "block_crest_mult": 18.0,
         "block_crest_axis": -2,
     },
+    "dpsk_gate_up_grad": {
+        "description": "DeepSeek moe.gate_up_proj grad: burst rows + SwiGLU +H twin correlated outlier cols + 5.7% scattered zero rows",
+        "mode": "parametric",
+        "dist": "student_t",
+        "shape": [2048, 4608],
+        "dtype": "bfloat16",
+        "rms": 3.0e-6,
+        "df": 2.5,
+        "col_scale_mode": "outlier_cols",
+        "col_outlier_ratio": 0.015,
+        "col_outlier_mult": 14.0,
+        "twin_col_corr": 0.85,
+        "row_scale_mode": "outlier_rows",
+        "row_outlier_ratio": 0.025,
+        "row_outlier_mult": 18.0,
+        "row0_mult": 3.7,
+        "zero_row_ratio": 0.057,
+        "zero_row_mode": "scattered",
+    },
+    "dpsk_wqb_act": {
+        "description": "DeepSeek attn.wq_b activation: 100% fixed column outliers with 95% same-sign DC bias (|mean|/rms~0.95)",
+        "mode": "parametric",
+        "dist": "skew_normal",
+        "shape": [512, 1280],
+        "dtype": "bfloat16",
+        "rms": 1.06,
+        "skew": -1.5,
+        "col_scale_mode": "outlier_cols",
+        "col_outlier_ratio": 0.02,
+        "col_outlier_mult": 5.5,
+        "col_dc_ratio": 0.02,
+        "col_dc_strength": 0.95,
+    },
+    "dpsk_wqb_wt": {
+        "description": "DeepSeek attn.wq_b weights: uniform Gaussian base + MLA RoPE stride-256 periodic outlier cols (offsets 192/193)",
+        "mode": "parametric",
+        "dist": "normal",
+        "shape": [1280, 4096],
+        "dtype": "bfloat16",
+        "rms": 0.026,
+        "periodic_col_stride": 256,
+        "periodic_col_offsets": [192, 193],
+        "periodic_col_mult": 4.8,
+    },
     "dpsk_wqb_grad": {
-        "description": "DeepSeek attn.wq_b activation_grad: smallest magnitude (1e-6) + 25x channel dynamic range + 40% zero rows",
+        "description": "DeepSeek attn.wq_b activation_grad: smallest magnitude (1e-6), RoPE periodic cols (offset 223), 6.8x Row-0 & zero rows",
         "mode": "parametric",
         "dist": "student_t",
         "shape": [512, 4096],
@@ -72,13 +125,20 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "rms": 1.0e-6,
         "df": 2.8,
         "col_scale_mode": "outlier_cols",
-        "col_outlier_ratio": 0.03,
-        "col_outlier_mult": 25.0,
-        "zero_row_ratio": 0.40,
-        "zero_row_contiguous": True,
+        "col_outlier_ratio": 0.02,
+        "col_outlier_mult": 18.0,
+        "periodic_col_stride": 256,
+        "periodic_col_offsets": [223],
+        "periodic_col_mult": 6.0,
+        "row_scale_mode": "outlier_rows",
+        "row_outlier_ratio": 0.03,
+        "row_outlier_mult": 15.0,
+        "row0_mult": 6.8,
+        "zero_row_ratio": 0.065,
+        "zero_row_mode": "scattered",
     },
     "dpsk_attn_act": {
-        "description": "DeepSeek attn.wq_a activation: moderate channel outliers (7.5x) with mild negative skew",
+        "description": "DeepSeek attn.wq_a activation: 97.5% fixed column outliers (7.9x) with mild negative skew",
         "mode": "parametric",
         "dist": "skew_normal",
         "shape": [512, 5120],
@@ -87,8 +147,65 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "skew": -2.2,
         "col_scale_mode": "outlier_cols",
         "col_outlier_ratio": 0.02,
-        "col_outlier_mult": 7.5,
+        "col_outlier_mult": 7.9,
         "col_bias_std": 0.25,
+    },
+    # --- Kimi-K3 93L MoE measured archetypes (calibrated from T2 formal-03 step 1/185 dumps) ---
+    "kimi_down_act": {
+        "description": "Kimi-K3 down_proj forward activation: RMS~2.21, symmetric Kurt~11.4, 93.9% isolated random spikes, flat cols (1.5x), both-axis MXFP8~29.45dB",
+        "mode": "parametric",
+        "dist": "student_t",
+        "shape": [2048, 3072],
+        "dtype": "bfloat16",
+        "rms": 2.21,
+        "df": 5.5,
+        "isolated_spike_ratio": 0.0012,
+        "isolated_spike_mult": 10.5,
+        "isolated_spike_sign": "both",
+    },
+    "kimi_down_grad": {
+        "description": "Kimi-K3 MXFP8-layer down_proj activation_grad: RMS~5.3e-5, 86% burst rows + 12.8x Row-0 + 0.7% scattered zero rows",
+        "mode": "parametric",
+        "dist": "student_t",
+        "shape": [2048, 3584],
+        "dtype": "bfloat16",
+        "rms": 5.3e-5,
+        "df": 3.0,
+        "row_scale_mode": "outlier_rows",
+        "row_outlier_ratio": 0.025,
+        "row_outlier_mult": 12.0,
+        "row0_mult": 12.8,
+        "zero_row_ratio": 0.007,
+        "zero_row_mode": "scattered",
+        "block_crest_ratio": 0.12,
+        "block_crest_mult": 12.0,
+        "block_crest_axis": -2,
+    },
+    "kimi_l92_grad": {
+        "description": "Kimi-K3 Layer-92 BF16-fallback trigger grad: ultra-tiny RMS~5.5e-7, 26.6% scattered zero rows, 12.8x Row-0, ax=-2 CrestP99~5.57",
+        "mode": "parametric",
+        "dist": "student_t",
+        "shape": [2048, 3584],
+        "dtype": "bfloat16",
+        "rms": 5.5e-7,
+        "df": 2.6,
+        "row_scale_mode": "outlier_rows",
+        "row_outlier_ratio": 0.03,
+        "row_outlier_mult": 16.0,
+        "row0_mult": 12.8,
+        "zero_row_ratio": 0.266,
+        "zero_row_mode": "scattered",
+        "block_crest_ratio": 0.22,
+        "block_crest_mult": 18.0,
+        "block_crest_axis": -2,
+    },
+    "kimi_down_wt": {
+        "description": "Kimi-K3 MoE down_proj continuous 3D weights [4, 3072, 3584]: uniform Gaussian, RMS~0.020, MXFP8~30.67dB",
+        "mode": "parametric",
+        "dist": "normal",
+        "shape": [4, 3072, 3584],
+        "dtype": "bfloat16",
+        "rms": 0.020,
     },
     # --- Qwen2.5-3B Dense SFT measured archetypes (calibrated from real ctlab SFT dump) ---
     "qwen_attn_act": {
@@ -118,10 +235,9 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "col_scale_mode": "outlier_cols",
         "col_outlier_ratio": 0.008,
         "col_outlier_mult": 65.0,
-        "outlier_mode": "element",
-        "outlier_ratio": 0.0006,
-        "outlier_mult": 70.0,
-        "outlier_sign": "pos",
+        "isolated_spike_ratio": 0.0006,
+        "isolated_spike_mult": 65.0,
+        "isolated_spike_sign": "pos",
     },
     "qwen_massive_gate_act": {
         "description": "Qwen2.5-3B L1+ mlp.gate_proj massive-activation anomaly: RMS~4.93, Kurt~602, Skew~-16.3, 178.7x outlier channels",
@@ -175,6 +291,55 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "block_crest_ratio": 0.20,
         "block_crest_mult": 16.0,
         "block_crest_axis": -2,
+    },
+    # --- Unified 5-Type Spatial Outlier Taxonomy Presets ---
+    "pattern_col_outlier": {
+        "description": "[5-Type #1] Fixed column outliers (hurts ax=-1 Fwd, safe on ax=-2 wgrad)",
+        "mode": "parametric",
+        "dist": "normal",
+        "shape": [1024, 2048],
+        "dtype": "bfloat16",
+        "rms": 0.30,
+        "outlier_pattern": "col",
+    },
+    "pattern_row_outlier": {
+        "description": "[5-Type #2] Burst token rows + Token-0 burst + scattered zero rows (safe ax=-1 dgrad, hurts ax=-2 wgrad)",
+        "mode": "parametric",
+        "dist": "student_t",
+        "df": 3.2,
+        "shape": [1024, 2048],
+        "dtype": "bfloat16",
+        "rms": 5.0e-5,
+        "outlier_pattern": "row",
+    },
+    "pattern_dual_outlier": {
+        "description": "[5-Type #3] Simultaneous fixed columns + burst rows + Row-0 (hurts BOTH ax=-1 and ax=-2)",
+        "mode": "parametric",
+        "dist": "student_t",
+        "df": 2.8,
+        "shape": [1024, 2048],
+        "dtype": "bfloat16",
+        "rms": 5.0e-5,
+        "outlier_pattern": "dual",
+    },
+    "pattern_isolated_spike": {
+        "description": "[5-Type #4] Isolated random 2D spikes (flat col/row profiles yet hurts BOTH ax=-1 and ax=-2)",
+        "mode": "parametric",
+        "dist": "student_t",
+        "df": 5.5,
+        "shape": [1024, 2048],
+        "dtype": "bfloat16",
+        "rms": 1.0,
+        "outlier_pattern": "isolated",
+    },
+    "pattern_uniform": {
+        "description": "[5-Type #5] Uniform near-Gaussian baseline (safe ~30.7 dB on both axes)",
+        "mode": "parametric",
+        "dist": "normal",
+        "shape": [1024, 2048],
+        "dtype": "bfloat16",
+        "rms": 0.025,
+        "outlier_pattern": "uniform",
     },
     # --- Generic directional & outlier test presets ---
     "channel_outlier_heavy": {
@@ -265,14 +430,227 @@ PRESETS: Dict[str, Dict[str, Any]] = {
     },
 }
 
+# ---------------------------------------------------------------------------
+# Curated 3-MatMul (Fwd / dgrad / wgrad) Coherent Layer Triplet Presets
+# ---------------------------------------------------------------------------
+
+TRIPLET_PRESETS: Dict[str, Dict[str, Any]] = {
+    "dpsk_moe_down_triplet": {
+        "description": "DeepSeek-V4.1 MoE down_proj (X, W, dY, group_list): positive-skew SwiGLU X + 4-expert W + burst-row dY",
+        "architecture": "moe",
+        "default_M": 1024,
+        "default_C_in": 2304,
+        "default_C_out": 5120,
+        "default_E": 4,
+        "dtype": "bfloat16",
+        "moe_unaligned": True,
+        "X_spec": {"preset": "dpsk_swiglu_act"},
+        "W_spec": {"mode": "parametric", "dist": "normal", "rms": 0.0223},
+        "dY_spec": {
+            "mode": "parametric",
+            "dist": "student_t",
+            "df": 3.0,
+            "rms": 2.8e-5,
+            "row_scale_mode": "outlier_rows",
+            "row_outlier_ratio": 0.025,
+            "row_outlier_mult": 16.0,
+            "row0_mult": 3.6,
+            "zero_row_ratio": 0.004,
+            "zero_row_mode": "scattered",
+            "block_crest_ratio": 0.14,
+            "block_crest_mult": 14.0,
+            "block_crest_axis": -2,
+        },
+    },
+    "dpsk_moe_gate_up_triplet": {
+        "description": "DeepSeek-V4.1 MoE gate_up_proj (X, W, dY, group_list): col-outlier X + 4-expert W + SwiGLU twin-col burst dY",
+        "architecture": "moe",
+        "default_M": 1024,
+        "default_C_in": 5120,
+        "default_C_out": 4608,
+        "default_E": 4,
+        "dtype": "bfloat16",
+        "moe_unaligned": True,
+        "X_spec": {
+            "mode": "parametric",
+            "dist": "normal",
+            "rms": 0.263,
+            "col_scale_mode": "outlier_cols",
+            "col_outlier_ratio": 0.015,
+            "col_outlier_mult": 3.5,
+        },
+        "W_spec": {"mode": "parametric", "dist": "normal", "rms": 0.0226},
+        "dY_spec": {"preset": "dpsk_gate_up_grad"},
+    },
+    "dpsk_attn_wqa_triplet": {
+        "description": "DeepSeek-V4.1 Dense MLA attn.wq_a (X, W, dY): 97.5% col-outlier X + uniform W + 12x Row-0 burst dY",
+        "architecture": "dense",
+        "default_M": 512,
+        "default_C_in": 5120,
+        "default_C_out": 1280,
+        "default_E": None,
+        "dtype": "bfloat16",
+        "moe_unaligned": False,
+        "X_spec": {"preset": "dpsk_attn_act"},
+        "W_spec": {"mode": "parametric", "dist": "normal", "rms": 0.0217},
+        "dY_spec": {
+            "mode": "parametric",
+            "dist": "student_t",
+            "df": 3.0,
+            "rms": 7.9e-5,
+            "row_scale_mode": "outlier_rows",
+            "row_outlier_ratio": 0.025,
+            "row_outlier_mult": 15.0,
+            "row0_mult": 12.0,
+            "zero_row_ratio": 0.065,
+            "zero_row_mode": "scattered",
+            "block_crest_ratio": 0.14,
+            "block_crest_mult": 13.0,
+            "block_crest_axis": -2,
+        },
+    },
+    "dpsk_attn_wqb_triplet": {
+        "description": "DeepSeek-V4.1 Dense MLA attn.wq_b (X, W, dY): DC-biased col X + RoPE periodic W + 1e-6 RoPE dual-outlier dY",
+        "architecture": "dense",
+        "default_M": 512,
+        "default_C_in": 1280,
+        "default_C_out": 4096,
+        "default_E": None,
+        "dtype": "bfloat16",
+        "moe_unaligned": False,
+        "X_spec": {"preset": "dpsk_wqb_act"},
+        "W_spec": {"preset": "dpsk_wqb_wt"},
+        "dY_spec": {"preset": "dpsk_wqb_grad"},
+    },
+    "qwen_mlp_down_triplet": {
+        "description": "Qwen2.5-3B Dense mlp.down_proj (X, W, dY): 92.8x SwiGLU pos-skew X + continuous W + SFT burst-row dY",
+        "architecture": "dense",
+        "default_M": 512,
+        "default_C_in": 11008,
+        "default_C_out": 2048,
+        "default_E": None,
+        "dtype": "bfloat16",
+        "moe_unaligned": False,
+        "X_spec": {"preset": "qwen_mlp_swiglu"},
+        "W_spec": {"mode": "parametric", "dist": "normal", "rms": 0.0195},
+        "dY_spec": {"preset": "qwen_sft_grad"},
+    },
+    "qwen_attn_q_triplet": {
+        "description": "Qwen2.5-3B Dense self_attn.q_proj (X, W, dY): 17.8x col-outlier X + continuous W + SFT dual-outlier dY",
+        "architecture": "dense",
+        "default_M": 512,
+        "default_C_in": 2048,
+        "default_C_out": 2048,
+        "default_E": None,
+        "dtype": "bfloat16",
+        "moe_unaligned": False,
+        "X_spec": {"preset": "qwen_attn_act"},
+        "W_spec": {"mode": "parametric", "dist": "normal", "rms": 0.0312},
+        "dY_spec": {"preset": "qwen_sft_grad"},
+    },
+    "kimi_moe_down_triplet": {
+        "description": "Kimi-K3 MXFP8-layer MoE down_proj (X, W, dY, group_list): 93.9%-isolated symmetric X + 4-expert W + 12.8x Row-0 dY",
+        "architecture": "moe",
+        "default_M": 2048,
+        "default_C_in": 3072,
+        "default_C_out": 3584,
+        "default_E": 4,
+        "dtype": "bfloat16",
+        "moe_unaligned": True,
+        "X_spec": {"preset": "kimi_down_act"},
+        "W_spec": {"preset": "kimi_down_wt"},
+        "dY_spec": {"preset": "kimi_down_grad"},
+    },
+    "kimi_l92_fallback_triplet": {
+        "description": "Kimi-K3 Layer-92 BF16-fallback MoE down_proj (X, W, dY, group_list): isolated X + W + 5.5e-7 & 26.6%-zero-row dY",
+        "architecture": "moe",
+        "default_M": 2048,
+        "default_C_in": 3072,
+        "default_C_out": 3584,
+        "default_E": 4,
+        "dtype": "bfloat16",
+        "moe_unaligned": True,
+        "X_spec": {"preset": "kimi_down_act"},
+        "W_spec": {"preset": "kimi_down_wt"},
+        "dY_spec": {"preset": "kimi_l92_grad"},
+    },
+}
+
 
 def list_presets() -> List[str]:
-    """Return sorted names of all built-in generation presets."""
+    """Return sorted names of all built-in single-tensor generation presets."""
     return sorted(PRESETS.keys())
 
 
 def get_preset(name: str) -> Dict[str, Any]:
-    """Return a deep copy of a named preset spec."""
+    """Return a deep copy of a named single-tensor preset spec."""
     if name not in PRESETS:
         raise KeyError(f"Unknown preset '{name}'. Available presets: {list_presets()}")
     return deepcopy(PRESETS[name])
+
+
+def list_triplet_presets() -> List[str]:
+    """Return sorted names of all built-in 3-MatMul (Fwd/dgrad/wgrad) layer triplet presets."""
+    return sorted(TRIPLET_PRESETS.keys())
+
+
+def get_triplet_preset(name: str) -> Dict[str, Any]:
+    """Return a deep copy of a named 3-MatMul triplet preset spec."""
+    if name not in TRIPLET_PRESETS:
+        raise KeyError(f"Unknown triplet preset '{name}'. Available triplet presets: {list_triplet_presets()}")
+    return deepcopy(TRIPLET_PRESETS[name])
+
+
+OUTLIER_PATTERN_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "col": {
+        "col_scale_mode": "outlier_cols",
+        "col_outlier_ratio": 0.02,
+        "col_outlier_mult": 16.0,
+    },
+    "row": {
+        "row_scale_mode": "outlier_rows",
+        "row_outlier_ratio": 0.025,
+        "row_outlier_mult": 14.0,
+        "row0_mult": 10.0,
+        "zero_row_ratio": 0.02,
+        "zero_row_mode": "scattered",
+        "block_crest_ratio": 0.12,
+        "block_crest_mult": 12.0,
+        "block_crest_axis": -2,
+    },
+    "dual": {
+        "col_scale_mode": "outlier_cols",
+        "col_outlier_ratio": 0.02,
+        "col_outlier_mult": 18.0,
+        "row_scale_mode": "outlier_rows",
+        "row_outlier_ratio": 0.025,
+        "row_outlier_mult": 15.0,
+        "row0_mult": 8.0,
+        "zero_row_ratio": 0.04,
+        "zero_row_mode": "scattered",
+        "block_crest_ratio": 0.14,
+        "block_crest_mult": 13.0,
+        "block_crest_axis": -2,
+    },
+    "isolated": {
+        "isolated_spike_ratio": 0.0012,
+        "isolated_spike_mult": 10.5,
+        "isolated_spike_sign": "both",
+    },
+    "uniform": {},
+}
+
+
+def expand_outlier_pattern(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Expand high-level ``outlier_pattern`` (``col``/``row``/``dual``/``isolated``/``uniform``) without clobbering explicit keys."""
+    out = dict(cfg)
+    pat = out.pop("outlier_pattern", None)
+    if not pat:
+        return out
+    pat_l = str(pat).lower()
+    if pat_l not in OUTLIER_PATTERN_DEFAULTS:
+        raise ValueError(f"Unknown outlier_pattern '{pat}'. Supported: {OUTLIER_PATTERNS}")
+    for k, v in OUTLIER_PATTERN_DEFAULTS[pat_l].items():
+        if out.get(k) is None:
+            out[k] = v
+    return out

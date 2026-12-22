@@ -222,3 +222,103 @@ def test_analyzer_markdown_report_per_layer_breakdown(tmp_path: Path) -> None:
     assert "| `MXFP8` |" in txt
     assert "| `BF16` |" in txt
 
+
+def test_gen_data_in_memory_single_and_triplet(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from llm_operand_toolkit import gen_data, gen_matmul_data
+    from llm_operand_toolkit.matmul_sim import eval_three_matmul_precision, quick_spatial_metrics
+    from llm_operand_toolkit.presets import list_triplet_presets
+
+    # 1. Single tensor: returns torch.Tensor directly & writes NO files by default
+    before_files = set(tmp_path.iterdir())
+    x = gen_data(preset="kimi_down_act", shape=(128, 256), dtype="bfloat16", seed=13)
+    assert isinstance(x, torch.Tensor)
+    assert list(x.shape) == [128, 256]
+    assert x.dtype == torch.bfloat16
+    assert set(tmp_path.iterdir()) == before_files
+
+    # Stress preset also returns plain torch.Tensor directly unless pack_mxfp8=True / return_bundle=True
+    x_stress = gen_data(preset="mxfp8_e8m0_boundary", shape=(64, 128), seed=5)
+    assert isinstance(x_stress, torch.Tensor)
+    b_stress = gen_data(preset="mxfp8_e8m0_boundary", shape=(64, 128), pack_mxfp8=True, seed=5)
+    assert isinstance(b_stress, dict) and "tensor" in b_stress and "mxfp8" in b_stress
+
+    # 2. Architectural & 2D spatial features verification
+    x_dc = gen_data(preset="dpsk_wqb_act", shape=(256, 256), dtype="float32", seed=7)
+    col_rms = x_dc.pow(2).mean(dim=0).sqrt().clamp_min(1e-12)
+    col_cons = (x_dc.mean(dim=0).abs() / col_rms)
+    assert float(col_cons.max().item()) >= 0.85
+
+    x_rope = gen_data(preset="dpsk_wqb_wt", shape=(128, 512), dtype="float32", seed=7)
+    c_rms = x_rope.pow(2).mean(dim=0).sqrt()
+    assert float(c_rms[192].item()) > 2.5 * float(c_rms.median().item())
+    assert float(c_rms[192 + 256].item()) > 2.5 * float(c_rms.median().item())
+
+    x_l92 = gen_data(preset="kimi_l92_grad", shape=(256, 128), dtype="float32", seed=7)
+    sp_l92 = quick_spatial_metrics(x_l92)
+    assert sp_l92["zero_row_pct"] > 20.0
+    assert sp_l92["row0_ratio"] > 5.0
+
+    # 3. All 8 curated 3-MatMul triplet presets (Dense + MoE) with compute_ref & pack_mxfp8
+    for tname in list_triplet_presets():
+        pkg = gen_data(preset=tname, M=96, C_in=64, C_out=96, compute_ref=True, pack_mxfp8=True, seed=21)
+        assert pkg["mode"] == "triplet"
+        assert list(pkg["X"].shape) == [96, 64]
+        assert list(pkg["dY"].shape) == [96, 96]
+        if pkg["architecture"] == "moe":
+            assert pkg["W"].ndim == 3 and pkg["group_list"] is not None
+            assert pkg["group_list"].dtype == torch.int64
+            if pkg["group_ends"][-1] < 96:
+                assert bool((pkg["X"][pkg["group_ends"][-1] :] == 0).all())
+                assert bool((pkg["dY"][pkg["group_ends"][-1] :] == 0).all())
+        else:
+            assert list(pkg["W"].shape) == [64, 96]
+            assert pkg["group_list"] is None
+        assert set(pkg["ref"].keys()) == {"Y", "dX", "dW"}
+        assert set(pkg["mxfp8"].keys()) >= {"fwd", "dgrad", "wgrad"}
+        mm_eval = eval_three_matmul_precision(pkg["X"], pkg["W"], pkg["dY"], group_ends=pkg["group_ends"])
+        assert all(k in mm_eval for k in ("fwd", "dgrad", "wgrad"))
+
+    # 4. Explicit out_in layout matches PyTorch nn.Linear W [C_out, C_in]
+    pkg_oi = gen_matmul_data(preset="qwen_mlp_down_triplet", M=64, C_in=128, C_out=64, weight_layout="out_in", compute_ref=True)
+    assert list(pkg_oi["W"].shape) == [64, 128]
+    assert list(pkg_oi["ref"]["dW"].shape) == [64, 128]
+
+    # 5. Profile-driven triplet generation (both MoE in_out and Qwen out_in)
+    from llm_operand_toolkit.analyzer import analyze_single_tensor
+
+    p_x = analyze_single_tensor(
+        torch.randn((96, 64)),
+        identity={"precision": "fp32", "step": 0, "layer": 0, "rank": 0, "module": "mlp.down_proj", "operand": "activation", "consumer_role": "forward", "source_format": "ctlab_manifest"},
+    )
+    p_w = analyze_single_tensor(
+        torch.randn((32, 64)) * 0.02,
+        identity={"precision": "fp32", "step": 0, "layer": 0, "rank": 0, "module": "mlp.down_proj", "operand": "weights", "consumer_role": "forward", "source_format": "ctlab_manifest"},
+    )
+    p_dy = analyze_single_tensor(
+        torch.randn((96, 32)) * 1e-4,
+        identity={"precision": "fp32", "step": 0, "layer": 0, "rank": 0, "module": "mlp.down_proj", "operand": "activation_grad", "consumer_role": "dgrad_and_wgrad", "source_format": "ctlab_manifest"},
+    )
+    assert "spatial_model" in p_x["generative_model"]
+    db_path = tmp_path / "triplet_profiles.json"
+    db_path.write_text(
+        json.dumps(
+            {
+                "model_name": "QwenMini",
+                "detected_scale_rule": "ocp_floor",
+                "aggregated_profiles": {
+                    "fp32|step_0000|layer_all|mlp.down_proj|activation|forward": p_x,
+                    "fp32|step_0000|layer_all|mlp.down_proj|weights|forward": p_w,
+                    "fp32|step_0000|layer_all|mlp.down_proj|activation_grad|dgrad_and_wgrad": p_dy,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    prof_pkg = gen_matmul_data(profiles=str(db_path), module="mlp.down_proj", M=80, weight_layout="in_out", compute_ref=True)
+    assert list(prof_pkg["X"].shape) == [80, 64]
+    assert list(prof_pkg["W"].shape) == [64, 32]
+    assert list(prof_pkg["dY"].shape) == [80, 32]
+    assert list(prof_pkg["ref"]["Y"].shape) == [80, 32]
+
+
