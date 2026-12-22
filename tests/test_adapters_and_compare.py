@@ -797,3 +797,62 @@ def test_v3_presets_triplets_and_outlier_patterns() -> None:
     with pytest.raises(ValueError):
         expand_outlier_pattern({"outlier_pattern": "nonexistent_mode"})
 
+
+def test_validation_plotter_helpers(tmp_path: Path) -> None:
+    from llm_operand_toolkit.validation_plotter import (
+        _write_validation_gallery_html,
+        select_validation_heroes,
+        summarize_validation_fit,
+    )
+
+    def _rec(mod: str, op: str, role: str, r1: float, s1: float, g1: float, r2: float, s2: float, g2: float, pat: str):
+        return {
+            "module": mod,
+            "operand": op,
+            "role": role,
+            "w1_norm": 0.01,
+            "sqnr_r1": r1,
+            "sqnr_s1": s1,
+            "sqnr_g1": g1,
+            "sqnr_r2": r2,
+            "sqnr_s2": s2,
+            "sqnr_g2": g2,
+            "d_sqnr1": abs(r1 - s1),
+            "d_sqnr2": abs(r2 - s2),
+            "chan_r": 12.0 if op == "activation" else 2.0,
+            "pattern_r": pat,
+            "pattern_s": pat,
+            "status": "PASS",
+        }
+
+    recs = [
+        _rec("ffn.experts.down_proj", "activation", "forward", 29.5, 29.4, 30.7, 29.5, 29.6, 30.7, "isolated"),
+        _rec("ffn.experts.down_proj", "activation", "wgrad", 29.5, 29.4, 30.7, 29.5, 29.6, 30.7, "isolated"),
+        _rec("attn.wq_a", "activation", "forward", 30.3, 30.3, 30.7, 30.6, 30.6, 30.7, "col"),
+        _rec("ffn.experts.down_proj", "activation_grad", "dgrad", 30.5, 30.3, 30.7, 28.6, 28.5, 30.7, "row"),
+        _rec("ffn.experts.down_proj", "weights", "forward", 30.7, 30.7, 30.7, 30.7, 30.7, 30.7, "uniform"),
+        _rec("attn.wq_b", "activation_grad", "dgrad_and_wgrad", 30.4, 29.8, 30.7, 29.1, 28.9, 30.7, "dual"),
+    ]
+    heroes = select_validation_heroes(recs, max_n=4)
+    assert len(heroes) == 4
+    # Deduplicated (down_proj, activation) should appear once with forward role
+    pairs = [(h["module"], h["operand"]) for h in heroes]
+    assert len(set(pairs)) == 4
+    assert ("ffn.experts.down_proj", "activation") in pairs
+    assert ("ffn.experts.down_proj", "activation_grad") in pairs
+    assert ("ffn.experts.down_proj", "weights") in pairs
+
+    mm = [{"d_fwd": 0.3, "d_dgrad": 0.4, "d_wgrad": 0.5, "status": "PASS"}]
+    s = summarize_validation_fit(recs, mm)
+    assert s["pass_rate_pct"] == 100.0
+    assert s["pattern_match_rate_pct"] == 100.0
+    assert s["mean_dsqnr_neg2_db"] < s["gauss_mean_dsqnr_neg2_db"]
+    assert s["matmul_pass_count"] == 1
+
+    html_p = _write_validation_gallery_html(
+        str(tmp_path), "DemoModel", s, [("V1", "V1.png", "desc1")]
+    )
+    assert Path(html_p).is_file()
+    assert "DemoModel" in Path(html_p).read_text(encoding="utf-8")
+
+

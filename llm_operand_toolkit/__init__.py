@@ -28,6 +28,7 @@ from .spatial_analyzer import (
     run_spatial_analysis,
 )
 from .universal_stats import METRIC_GLOSSARY, compute_universal_stats
+from .validation_plotter import generate_validation_plots, select_validation_heroes, summarize_validation_fit
 from .visualizer import export_numeric_tables, generate_visualization_suite
 
 __version__ = "3.0.0"
@@ -109,6 +110,7 @@ __all__ = [
     "gen_matmul_data",
     "generate_3d_outlier_visuals",
     "generate_compact_outlier_figure",
+    "generate_validation_plots",
     "generate_visualization_suite",
     "get_preset",
     "get_triplet_preset",
@@ -125,7 +127,9 @@ __all__ = [
     "safe_rms",
     "safe_sqnr_metrics",
     "sample_empirical_cdf",
+    "select_validation_heroes",
     "simulate_three_matmul",
+    "summarize_validation_fit",
     "wasserstein_1d",
     "write_comparison_outputs",
 ]
