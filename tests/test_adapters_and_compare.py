@@ -644,6 +644,50 @@ def test_compact_outlier_plot_classifier_and_grid_layouts() -> None:
     assert "首行12.8×" in line and "零行27%" in line
 
 
+def test_ppt_section_figs_slice_extraction(tmp_path: Path) -> None:
+    from llm_operand_toolkit.ppt_section_figs import (
+        extract_kimi_layer_slices,
+        find_down_proj_row,
+        load_profile_slice,
+    )
+
+    def _p(step: int, lyr: str | int, op: str, rms: float, mx: bool = True):
+        return {
+            "canonical_shape": [11680, 3072],
+            "identity": {"precision": "bf16", "step": step, "layer": lyr, "rank": 0, "module": "ffn.experts.down_proj", "operand": op, "consumer_role": "forward", "mx_enabled": mx},
+            "global": {"rms": rms, "absmax": rms * 14.0, "excess_kurtosis": 11.4, "skewness": 0.01, "zero_row_ratio": 0.266},
+            "structure": {"chan_absmax_max_over_med": 1.6, "row_rms_max_over_med": 1.2, "row0_scale_ratio": 1.0},
+            "mxfp8_axis_neg1": {"sqnr_db": 29.45, "crest_p50_p90_p99_max": [2.2, 3.5, 5.19, 5.6]},
+            "mxfp8_axis_neg2": {"sqnr_db": 29.31, "crest_p50_p90_p99_max": [2.2, 3.5, 5.57, 5.6]},
+        }
+
+    kimi_db = {
+        "model_name": "Kimi-K3",
+        "aggregated_profiles": {
+            "bf16|step_0185|layer_all|ffn.experts.down_proj|activation|forward": _p(185, "all", "activation", 2.21, True),
+            "bf16|step_0185|layer_all|ffn.experts.down_proj|activation_grad|dgrad": _p(185, "all", "activation_grad", 5.3e-5, True),
+        },
+        "per_layer_profiles": {
+            "bf16|step_0001|layer_46|ffn.experts.down_proj|activation_grad|dgrad": _p(1, 46, "activation_grad", 4.3e-6, True),
+            "bf16|step_0185|layer_01|ffn.experts.down_proj|activation_grad|dgrad": _p(185, 1, "activation_grad", 1.06e-4, True),
+            "bf16|step_0185|layer_92|ffn.experts.down_proj|activation_grad|dgrad": _p(185, 92, "activation_grad", 5.5e-7, False),
+        },
+    }
+    kp = tmp_path / "kimi.json"
+    kp.write_text(json.dumps(kimi_db), encoding="utf-8")
+
+    b = load_profile_slice(str(kp))
+    assert b["step"] == 185 and b["precision"] == "bf16"
+    assert find_down_proj_row(b["rows"], "activation")["rms"] == 2.21
+    slices = extract_kimi_layer_slices(b)
+    assert [(s["step"], s["layer"], s["policy"]) for s in slices] == [
+        (1, 46, "MXFP8"),
+        (185, 1, "MXFP8"),
+        (185, 92, "BF16"),
+    ]
+
+
+
 
 
 

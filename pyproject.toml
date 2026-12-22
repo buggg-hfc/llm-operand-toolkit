@@ -35,6 +35,7 @@ llm-export-ppt = "llm_operand_toolkit.ppt_exporter:main"
 llm-spatial = "llm_operand_toolkit.spatial_analyzer:main"
 llm-plot-3d = "llm_operand_toolkit.plot_3d:main"
 llm-plot-compact = "llm_operand_toolkit.compact_outlier_plot:main"
+llm-plot-ppt-sections = "llm_operand_toolkit.ppt_section_figs:main"
 
 [tool.setuptools.packages.find]
 include = ["llm_operand_toolkit*"]
