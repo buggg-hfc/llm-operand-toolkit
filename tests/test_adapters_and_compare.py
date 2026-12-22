@@ -604,6 +604,47 @@ def test_visualizer_multimodel_archetype_selection() -> None:
     assert len(picked_k) == 4
 
 
+def test_compact_outlier_plot_classifier_and_grid_layouts() -> None:
+    from llm_operand_toolkit.compact_outlier_plot import (
+        OUTLIER_TYPES,
+        classify_outlier_pattern,
+        format_compact_metrics_line,
+        plan_compact_grid,
+    )
+
+    assert set(OUTLIER_TYPES.keys()) == {"col", "row", "both", "scatter", "uniform"}
+
+    # Verify exact real-model archetypes across all 5 unified classes
+    assert classify_outlier_pattern(7.9, 1.1, 0.99, 70.9, 97.5, 2.5) == "col"        # DeepSeek wq_a act
+    assert classify_outlier_pattern(4.9, 1.1, 0.98, 1.8, 36.4, 1.6) == "col"         # DeepSeek wq_b wt (RoPE periodic)
+    assert classify_outlier_pattern(3.3, 184.5, 11.99, 69.3, 3.6, 97.9) == "row"     # DeepSeek wq_a grad
+    assert classify_outlier_pattern(2.4, 184.5, 12.77, 47.3, 1.8, 86.1) == "row"     # Kimi-K3 down_proj grad
+    assert classify_outlier_pattern(22.7, 50.0, 6.82, 1700.8, 25.7, 61.9) == "both"  # DeepSeek wq_b grad
+    assert classify_outlier_pattern(1.5, 1.2, 0.95, 11.4, 4.2, 2.0) == "scatter"     # Kimi-K3 down_proj act
+    assert classify_outlier_pattern(12.8, 3.4, 1.09, 1605.2, 13.4, 11.1) == "scatter"  # DeepSeek down_proj act
+    assert classify_outlier_pattern(1.6, 1.0, 1.02, 0.0, 1.3, 1.5) == "uniform"      # Kimi-K3 weights
+
+    # Verify grid plans for DeepSeek (3x4), Qwen (4x7 and 3x7), and Kimi-K3 (2x3)
+    dpsk_keys = [(m, op) for m in ("attn.wq_a", "attn.wq_b", "ffn.experts.gate_up_proj", "ffn.experts.down_proj") for op in ("activation", "activation_grad", "weights")]
+    g_dpsk, r_dpsk, c_dpsk = plan_compact_grid("dsv41", dpsk_keys)
+    assert len(g_dpsk) == 3 and len(g_dpsk[0]) == 4 and len(r_dpsk) == 3 and len(c_dpsk) == 4
+
+    qwen_mods = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj")
+    qwen_keys = [(m, op) for m in qwen_mods for op in ("activation", "activation_grad", "weight_grad", "weights")]
+    g_q4, _, _ = plan_compact_grid("ctlab_manifest", qwen_keys, include_wgrad=True)
+    g_q3, _, _ = plan_compact_grid("ctlab_manifest", qwen_keys, include_wgrad=False)
+    assert len(g_q4) == 4 and len(g_q4[0]) == 7
+    assert len(g_q3) == 3 and len(g_q3[0]) == 7
+
+    kimi_keys = [("ffn.experts.down_proj", op) for op in ("activation", "output_activation", "weights", "activation_grad", "input_grad", "weight_grad")]
+    g_k, r_k, _ = plan_compact_grid("kimi_gmm", kimi_keys)
+    assert len(g_k) == 2 and len(g_k[0]) == 3 and r_k == ["forward_and_weights", "backward_grads"]
+
+    line = format_compact_metrics_line({"chan_ratio": 2.4, "row_ratio": 184.5, "row0_ratio": 12.8, "zero_row_pct": 26.6, "col_pct": 1.8, "row_pct": 86.1, "isolated_pct": 13.7}, "row", lang="zh")
+    assert "首行12.8×" in line and "零行27%" in line
+
+
+
 
 
 

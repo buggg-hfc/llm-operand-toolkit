@@ -6,6 +6,7 @@ import importlib
 from typing import Any
 
 from .adapters import CtlabManifestAdapter, DeepSeekV41Adapter, GenericDirAdapter, KimiK3GmmAdapter, detect_adapter
+from .compact_outlier_plot import classify_outlier_pattern, generate_compact_outlier_figure, plan_compact_grid
 from .comparator import compare_profile_dbs, write_comparison_outputs
 from .plot_3d import build_interactive_3d_html, generate_3d_outlier_visuals
 from .ppt_exporter import build_executive_summary_data, export_executive_presentation
@@ -70,6 +71,7 @@ __all__ = [
     "build_executive_summary_data",
     "build_interactive_3d_html",
     "classify_distribution_tags",
+    "classify_outlier_pattern",
     "compare_profile_dbs",
     "compute_cross_slice_persistence",
     "compute_e8m0_codes",
@@ -83,6 +85,7 @@ __all__ = [
     "export_numeric_tables",
     "fast_quantiles",
     "generate_3d_outlier_visuals",
+    "generate_compact_outlier_figure",
     "generate_visualization_suite",
     "get_preset",
     "inject_outliers",
@@ -90,6 +93,7 @@ __all__ = [
     "normalize_device",
     "pack_ascend_mxfp8",
     "parse_shape",
+    "plan_compact_grid",
     "run_batch_config",
     "run_spatial_analysis",
     "safe_rms",
