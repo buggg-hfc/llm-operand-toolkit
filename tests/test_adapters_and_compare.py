@@ -563,6 +563,48 @@ def test_kimi_k3_gmm_adapter_discovery_and_block_reader(tmp_path: Path) -> None:
     assert adp_dsv.ranks == ["rank_0"]
 
 
+def test_visualizer_multimodel_archetype_selection() -> None:
+    from llm_operand_toolkit.visualizer import _pick_diverse_archetypes, _select_plot_rows
+
+    def _row(mod: str, op: str, kurt: float, chan: float, sqnr: float):
+        return {
+            "module": mod,
+            "operand": op,
+            "label": f"{mod} | {op}",
+            "excess_kurtosis": kurt,
+            "chan_absmax_max_over_med": chan,
+            "mxfp8_min_sqnr_db": sqnr,
+            "_prof": {"global": {"exp_hist": {"-2": 1.0}}, "mxfp8_axis_neg1": {"e8m0_hist": {"120": 1.0}}},
+        }
+
+    # Qwen-like 30 rows (>24): should cap cleanly at 24 keeping core A/W/dY + worst extras
+    qwen_rows = (
+        [_row(f"mod_{i}", "activation", 10.0 + i, 5.0 + i, 29.5) for i in range(7)]
+        + [_row(f"mod_{i}", "activation_grad", 50.0 + i, 8.0, 29.0) for i in range(7)]
+        + [_row(f"mod_{i}", "weights", 0.5, 2.0, 30.5) for i in range(7)]
+        + [_row(f"mod_{i}", "output_activation", 4.0, 3.0, 26.5 + i) for i in range(9)]
+    )
+    sel_q = _select_plot_rows(qwen_rows, max_rows=24)
+    assert len(sel_q) == 24
+    # DeepSeek-only preferred list must still fall back to 5 diverse Qwen rows
+    picked_q = _pick_diverse_archetypes(sel_q, [("attn.wq_a", "activation", "#2563eb", "wq_a")], n=5, require_field="exp_hist")
+    assert len(picked_q) == 5
+
+    # Kimi-K3-like 6 rows (single module): keep all 6 and pick 4 diverse archetypes without empty slots
+    kimi_rows = [
+        _row("ffn.experts.down_proj", "activation", 11.4, 1.5, 29.45),
+        _row("ffn.experts.down_proj", "activation_grad", 81.6, 2.4, 29.52),
+        _row("ffn.experts.down_proj", "weights", 0.0, 1.6, 30.67),
+        _row("ffn.experts.down_proj", "output_activation", 0.0, 1.4, 30.77),
+        _row("ffn.experts.down_proj", "input_grad", 82.0, 2.2, 29.53),
+        _row("ffn.experts.down_proj", "weight_grad", 1.1, 2.7, 30.34),
+    ]
+    assert len(_select_plot_rows(kimi_rows, max_rows=24)) == 6
+    picked_k = _pick_diverse_archetypes(kimi_rows, [("ffn.experts.down_proj", "activation", "#2563eb", "moe.down | act")], n=4)
+    assert len(picked_k) == 4
+
+
+
 
 
 

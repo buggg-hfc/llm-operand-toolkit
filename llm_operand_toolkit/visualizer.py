@@ -45,10 +45,13 @@ ROLE_PRIORITY: Dict[str, int] = {
 }
 
 OPERAND_COLORS: Dict[str, str] = {
-    "activation": "#2563eb",       # Royal Blue
-    "activation_grad": "#dc2626",  # Crimson Red
-    "weights": "#059669",          # Emerald Green
-    "other": "#7c3aed",            # Violet
+    "activation": "#2563eb",         # Royal Blue
+    "output_activation": "#0284c7",  # Sky Blue
+    "activation_grad": "#dc2626",    # Crimson Red
+    "input_grad": "#f97316",         # Orange
+    "weight_grad": "#9333ea",        # Purple
+    "weights": "#059669",            # Emerald Green
+    "other": "#7c3aed",              # Violet
 }
 
 MODULE_SHORT: Dict[str, str] = {
@@ -69,6 +72,9 @@ OPERAND_SHORT: Dict[str, str] = {
     "activation": "act",
     "activation_grad": "grad",
     "weights": "wt",
+    "output_activation": "out_act",
+    "input_grad": "in_grad",
+    "weight_grad": "wt_grad",
 }
 
 
@@ -77,6 +83,82 @@ def short_label(module: str, operand: str) -> str:
     m = MODULE_SHORT.get(module, module)
     o = OPERAND_SHORT.get(operand, operand)
     return f"{m} | {o}"
+
+
+def _select_plot_rows(rows: Sequence[Dict[str, Any]], max_rows: int = 24) -> List[Dict[str, Any]]:
+    """Keep all rows when compact (<= max_rows); for large captures (e.g. Qwen 60 tensors), keep core A/W/dY + top-risk extras."""
+    if len(rows) <= max_rows:
+        return list(rows)
+    core_ops = {"activation", "activation_grad", "weights"}
+    core = [r for r in rows if r["operand"] in core_ops]
+    extras = [r for r in rows if r["operand"] not in core_ops and r["mxfp8_min_sqnr_db"] > 0]
+    extras_sorted = sorted(extras, key=lambda r: r["mxfp8_min_sqnr_db"])
+    budget = max(0, max_rows - len(core))
+    return core + extras_sorted[:budget]
+
+
+def _pick_diverse_archetypes(
+    rows: Sequence[Dict[str, Any]],
+    preferred: Sequence[Tuple[str, str, str, str]],
+    n: int = 5,
+    require_field: Optional[str] = None,
+) -> List[Tuple[Dict[str, Any], str, str]]:
+    """Select up to ``n`` representative ``(row, color, title)`` tuples across any model architecture."""
+    palette = ["#2563eb", "#0284c7", "#dc2626", "#ea580c", "#059669", "#9333ea"]
+
+    def _has_data(r: Dict[str, Any]) -> bool:
+        if require_field == "exp_hist":
+            return bool((r["_prof"].get("global") or {}).get("exp_hist"))
+        if require_field == "e8m0_hist":
+            return bool((r["_prof"].get("mxfp8_axis_neg1") or {}).get("e8m0_hist"))
+        return True
+
+    valid = [r for r in rows if _has_data(r)]
+    if not valid:
+        return []
+
+    picked: List[Tuple[Dict[str, Any], str, str]] = []
+    seen: set[Tuple[str, str]] = set()
+    for mod, op, col, lbl in preferred:
+        hit = next((r for r in valid if r["module"] == mod and r["operand"] == op), None)
+        if hit is not None and (hit["module"], hit["operand"]) not in seen:
+            picked.append((hit, col, lbl))
+            seen.add((hit["module"], hit["operand"]))
+            if len(picked) >= n:
+                return picked
+
+    # Model-agnostic diverse fallback for Qwen, Kimi-K3, and custom architectures
+    acts = [r for r in valid if r["operand"] == "activation"]
+    grads = [r for r in valid if r["operand"] == "activation_grad"]
+    wts = [r for r in valid if r["operand"] == "weights"]
+    others = [r for r in valid if r["operand"] not in {"activation", "activation_grad", "weights"}]
+
+    candidates: List[Dict[str, Any]] = []
+    if acts:
+        candidates.append(max(acts, key=lambda r: r["excess_kurtosis"]))
+        candidates.append(max(acts, key=lambda r: r["chan_absmax_max_over_med"]))
+    if grads:
+        candidates.append(min(grads, key=lambda r: r["mxfp8_min_sqnr_db"]))
+        candidates.append(max(grads, key=lambda r: r["excess_kurtosis"]))
+    if wts:
+        candidates.append(min(wts, key=lambda r: r["mxfp8_min_sqnr_db"]))
+    candidates.extend(sorted(others, key=lambda r: r["mxfp8_min_sqnr_db"]))
+    candidates.extend(sorted(valid, key=lambda r: -r["excess_kurtosis"]))
+
+    for r in candidates:
+        key = (r["module"], r["operand"])
+        if key in seen:
+            continue
+        col = OPERAND_COLORS.get(r["operand"], palette[len(picked) % len(palette)])
+        # Avoid duplicate color if already used by another pick
+        used_cols = {c for _, c, _ in picked}
+        if col in used_cols:
+            col = next((c for c in palette if c not in used_cols), col)
+        picked.append((r, col, r["label"]))
+        seen.add(key)
+        if len(picked) >= n:
+            break
+    return picked
 
 
 def parse_step_num(step_val: Any) -> int:
@@ -635,9 +717,11 @@ def _plot_00a_boxplot_quantiles(rows: List[Dict[str, Any]], model_name: str, ste
     import matplotlib.pyplot as plt
     import numpy as np
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.8, 6.0), gridspec_kw={"width_ratios": [1.15, 1.0]})
+    plot_rows = _select_plot_rows(rows)
+    fig_h = max(6.0, min(11.5, 0.34 * len(plot_rows) + 1.9))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.8, fig_h), gridspec_kw={"width_ratios": [1.15, 1.0]})
 
-    enriched = [(r, compute_universal_stats(r["_prof"])) for r in rows]
+    enriched = [(r, compute_universal_stats(r["_prof"])) for r in plot_rows]
     y = np.arange(len(enriched))
     labels = [r["label"] for r, _ in enriched]
 
@@ -699,8 +783,10 @@ def _plot_00b_sign_and_normality(rows: List[Dict[str, Any]], model_name: str, st
     import matplotlib.pyplot as plt
     import numpy as np
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.8, 5.8))
-    enriched = [(r, compute_universal_stats(r["_prof"])) for r in rows]
+    plot_rows = _select_plot_rows(rows)
+    fig_h = max(5.8, min(11.5, 0.34 * len(plot_rows) + 1.9))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.8, fig_h))
+    enriched = [(r, compute_universal_stats(r["_prof"])) for r in plot_rows]
     y = np.arange(len(enriched))
     labels = [r["label"] for r, _ in enriched]
 
@@ -763,8 +849,11 @@ def _plot_00c_energy_pareto(rows: List[Dict[str, Any]], model_name: str, step: i
     import matplotlib.pyplot as plt
     import numpy as np
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.8, 5.6), gridspec_kw={"width_ratios": [1.1, 1.0]})
-    enriched = [(r, compute_universal_stats(r["_prof"])) for r in rows]
+    plot_rows = _select_plot_rows(rows)
+    fig_h = max(5.6, min(11.5, 0.34 * len(plot_rows) + 1.9))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.8, fig_h), gridspec_kw={"width_ratios": [1.1, 1.0]})
+    enriched = [(r, compute_universal_stats(r["_prof"])) for r in plot_rows]
+    stats_by_key = {(r["module"], r["operand"]): u for r, u in enriched}
 
     # Left: Pareto Energy Concentration Curves (Top-k% largest |x| -> % of total ∑x²)
     picks = [
@@ -778,11 +867,8 @@ def _plot_00c_energy_pareto(rows: List[Dict[str, Any]], model_name: str, step: i
     g_y = [gaussian_pareto_energy_share(f) * 100.0 for f in g_x]
     ax1.plot(g_x * 100.0, g_y, color="#64748b", ls="--", lw=2.0, label=_txt(lang, "标准高斯理论曲线 (Top1%=8.6%)", "Gaussian Baseline (Top1%=8.6%)"))
 
-    for mod, op, col, lbl in picks:
-        hit = next(((r, u) for r, u in enriched if r["module"] == mod and r["operand"] == op), None)
-        if not hit:
-            continue
-        _, u = hit
+    for r, col, lbl in _pick_diverse_archetypes(plot_rows, picks, n=5):
+        u = stats_by_key[(r["module"], r["operand"])]
         px = np.array(u["_pareto_x"]) * 100.0
         py = np.array(u["_pareto_y"]) * 100.0
         mask = px >= 0.005
@@ -831,18 +917,12 @@ def _plot_00d_universal_histograms(rows: List[Dict[str, Any]], model_name: str, 
     import numpy as np
 
     wanted = [
-        ("ffn.experts.down_proj", "activation", _txt(lang, "moe.down | 激活 (强正偏重尾)", "moe.down | Activation (Pos-Skew Heavy Tail)")),
-        ("attn.wq_a", "activation", _txt(lang, "attn.wq_a | 激活 (负偏通道离群)", "attn.wq_a | Activation (Neg-Skew)")),
-        ("ffn.experts.gate_up_proj", "activation_grad", _txt(lang, "moe.gate_up | 梯度 (对称尖峰重尾)", "moe.gate_up | Grad (Peaked Heavy Tail)")),
-        ("ffn.experts.down_proj", "weights", _txt(lang, "moe.down | 权重 (近高斯对照)", "moe.down | Weights (Near-Gaussian)")),
+        ("ffn.experts.down_proj", "activation", "#2563eb", _txt(lang, "moe.down | 激活 (重尾特征)", "moe.down | Activation")),
+        ("attn.wq_a", "activation", "#0284c7", _txt(lang, "attn.wq_a | 激活 (负偏通道离群)", "attn.wq_a | Activation")),
+        ("ffn.experts.gate_up_proj", "activation_grad", "#dc2626", _txt(lang, "moe.gate_up | 梯度 (尖峰重尾)", "moe.gate_up | Grad")),
+        ("ffn.experts.down_proj", "weights", "#059669", _txt(lang, "moe.down | 权重 (近高斯对照)", "moe.down | Weights")),
     ]
-    selected = []
-    for mod, op, title in wanted:
-        r = next((x for x in rows if x["module"] == mod and x["operand"] == op), None)
-        if r is not None:
-            selected.append((r, title))
-    if not selected:
-        selected = [(r, r["label"]) for r in rows[:4]]
+    selected = [(r, title) for r, _, title in _pick_diverse_archetypes(_select_plot_rows(rows), wanted, n=4)]
 
     fig, axes = plt.subplots(2, 2, figsize=(13.8, 9.0))
     for idx, ax in enumerate(axes.ravel()):
@@ -902,10 +982,12 @@ def _plot_01_magnitude_and_exp(rows: List[Dict[str, Any]], model_name: str, step
     import matplotlib.pyplot as plt
     import numpy as np
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, 5.8), gridspec_kw={"width_ratios": [1.15, 1.0]})
+    plot_rows = _select_plot_rows(rows)
+    fig_h = max(5.8, min(11.5, 0.34 * len(plot_rows) + 1.9))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, fig_h), gridspec_kw={"width_ratios": [1.15, 1.0]})
 
     # Left: RMS vs AbsMax horizontal range dumbbell (log10 scale)
-    ordered = sorted(rows, key=lambda r: r["rms"])
+    ordered = sorted(plot_rows, key=lambda r: r["rms"])
     y = np.arange(len(ordered))
     labels = [r["label"] for r in ordered]
     rms_v = [max(r["rms"], 1e-9) for r in ordered]
@@ -928,7 +1010,7 @@ def _plot_01_magnitude_and_exp(rows: List[Dict[str, Any]], model_name: str, step
     ax1.set_title(_txt(lang, f"{model_name} 全局量级谱：RMS 到 AbsMax (Step {step})", f"{model_name} Magnitude Spectrum: RMS to AbsMax (Step {step})"))
     ax1.legend(loc="lower right")
 
-    # Right: 2^e Exponent Histogram for 4 representative operands
+    # Right: 2^e Exponent Histogram for up to 5 representative operands
     picks = [
         ("ffn.experts.down_proj", "activation", "#2563eb", "moe.down | act"),
         ("attn.wq_b", "activation", "#0284c7", "wq_b | act"),
@@ -937,10 +1019,7 @@ def _plot_01_magnitude_and_exp(rows: List[Dict[str, Any]], model_name: str, step
         ("ffn.experts.gate_up_proj", "activation_grad", "#f97316", "moe.gate_up | grad"),
     ]
     plotted_any = False
-    for mod, op, col, lbl in picks:
-        match = next((r for r in rows if r["module"] == mod and r["operand"] == op), None)
-        if not match:
-            continue
+    for match, col, lbl in _pick_diverse_archetypes(plot_rows, picks, n=5, require_field="exp_hist"):
         eh = (match["_prof"].get("global") or {}).get("exp_hist") or {}
         if not eh:
             continue
@@ -953,7 +1032,7 @@ def _plot_01_magnitude_and_exp(rows: List[Dict[str, Any]], model_name: str, step
     if plotted_any:
         ax2.set_xlabel(_txt(lang, "二进制指数 e (数值落于 [2^e, 2^(e+1)))", "Binary Exponent e (|x| in [2^e, 2^(e+1)))"))
         ax2.set_ylabel(_txt(lang, "非零元素占比 (%)", "Non-zero Element Share (%)"))
-        ax2.set_title(_txt(lang, "代表性张量二进制指数谱 (跨度 > 25 bits)", "Binary Exponent Spectrum Across Operands"))
+        ax2.set_title(_txt(lang, "代表性张量二进制指数谱", "Binary Exponent Spectrum Across Operands"))
         ax2.legend(loc="upper left")
     else:
         ax2.text(0.5, 0.5, "No exp_hist available", ha="center", va="center", transform=ax2.transAxes)
@@ -968,15 +1047,20 @@ def _plot_02_tail_quadrant(rows: List[Dict[str, Any]], model_name: str, step: in
     import matplotlib.pyplot as plt
     import numpy as np
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, 5.6), gridspec_kw={"width_ratios": [1.25, 1.0]})
+    plot_rows = _select_plot_rows(rows)
+    fig_h = max(5.6, min(11.5, 0.34 * len(plot_rows) + 1.9))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, fig_h), gridspec_kw={"width_ratios": [1.25, 1.0]})
 
     # Left: Skewness vs log10(Kurtosis + 1) quadrant scatter
     for op, col, mk, leg in [
         ("activation", "#2563eb", "o", _txt(lang, "前向激活 (Activation)", "Activation")),
         ("activation_grad", "#dc2626", "^", _txt(lang, "反向梯度 (Grad)", "Activation Grad")),
         ("weights", "#059669", "s", _txt(lang, "权重 (Weights)", "Weights")),
+        ("output_activation", "#0284c7", "P", _txt(lang, "输出激活 (Out Act)", "Output Act")),
+        ("input_grad", "#f97316", "v", _txt(lang, "输入梯度 (In Grad)", "Input Grad")),
+        ("weight_grad", "#9333ea", "D", _txt(lang, "权重梯度 (Wt Grad)", "Weight Grad")),
     ]:
-        sub = [r for r in rows if r["operand"] == op]
+        sub = [r for r in plot_rows if r["operand"] == op]
         if not sub:
             continue
         xs = [r["skewness"] for r in sub]
@@ -988,8 +1072,10 @@ def _plot_02_tail_quadrant(rows: List[Dict[str, Any]], model_name: str, step: in
     ax1.axvline(0.0, color="#64748b", ls=":", lw=1.1, alpha=0.7)
     ax1.text(0.98, math.log10(21.0) + 0.08, _txt(lang, "重尾警戒线 (Kurt=20)", "Heavy-tail (Kurt=20)"), transform=ax1.get_yaxis_transform(), ha="right", fontsize=8.5, color="#b45309")
 
-    # Non-overlapping annotations using vertical staggering
-    pts = sorted(rows, key=lambda r: (math.log10(max(r["excess_kurtosis"], 0.0) + 1.0), r["skewness"]))
+    # Non-overlapping annotations (label top-14 most extreme when many tensors to keep clean)
+    pts = sorted(plot_rows, key=lambda r: (math.log10(max(r["excess_kurtosis"], 0.0) + 1.0), abs(r["skewness"])))
+    if len(pts) > 14:
+        pts = pts[-12:] + pts[:2]
     used_pos: List[Tuple[float, float]] = []
     for r in pts:
         x0 = r["skewness"]
@@ -1006,7 +1092,7 @@ def _plot_02_tail_quadrant(rows: List[Dict[str, Any]], model_name: str, step: in
             xy=(x0, y0),
             xytext=(x0 + dx, y0 + dy),
             ha=ha,
-            fontsize=8.3,
+            fontsize=8.1,
             color="#0f172a",
             arrowprops={"arrowstyle": "-", "color": "#94a3b8", "lw": 0.7},
         )
@@ -1014,10 +1100,10 @@ def _plot_02_tail_quadrant(rows: List[Dict[str, Any]], model_name: str, step: in
     ax1.set_xlabel(_txt(lang, "偏度 Skewness (0=对称, >0 强正偏, <0 负偏)", "Skewness (0=symmetric, >0 positive skew)"))
     ax1.set_ylabel(_txt(lang, "log10(超额峰度 Kurtosis + 1)", "log10(Excess Kurtosis + 1)"))
     ax1.set_title(_txt(lang, f"{model_name} 重尾峰度 vs 偏度四象限 (Step {step})", f"{model_name} Heavy-Tail Kurtosis vs Skewness (Step {step})"))
-    ax1.legend(loc="lower right")
+    ax1.legend(loc="lower right", fontsize=8.2)
 
     # Right: Ranked log10(Kurtosis+1) horizontal bar chart with exact Kurtosis callouts
-    ordered = sorted(rows, key=lambda r: r["excess_kurtosis"])
+    ordered = sorted(plot_rows, key=lambda r: r["excess_kurtosis"])
     y = np.arange(len(ordered))
     vals = [math.log10(max(r["excess_kurtosis"], 0.0) + 1.0) for r in ordered]
     cols = [OPERAND_COLORS.get(r["operand"], "#64748b") for r in ordered]
@@ -1041,9 +1127,11 @@ def _plot_03_directional_outliers(rows: List[Dict[str, Any]], model_name: str, s
     import matplotlib.pyplot as plt
     import numpy as np
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, 5.8), gridspec_kw={"width_ratios": [1.2, 1.0]})
+    plot_rows = _select_plot_rows(rows)
+    fig_h = max(5.8, min(11.5, 0.34 * len(plot_rows) + 1.9))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, fig_h), gridspec_kw={"width_ratios": [1.2, 1.0]})
 
-    ordered = sorted(rows, key=lambda r: max(r["chan_absmax_max_over_med"], r["row_rms_max_over_med"]))
+    ordered = sorted(plot_rows, key=lambda r: max(r["chan_absmax_max_over_med"], r["row_rms_max_over_med"]))
     y = np.arange(len(ordered))
     h = 0.36
     c_vals = [max(r["chan_absmax_max_over_med"], 1.0) for r in ordered]
@@ -1065,7 +1153,7 @@ def _plot_03_directional_outliers(rows: List[Dict[str, Any]], model_name: str, s
     ax1.legend(loc="lower right")
 
     # Right: Zero-Row % & 6-sigma outlier % comparison
-    ord2 = sorted(rows, key=lambda r: (r["zero_row_pct"], r["outlier_6sigma_pct"]))
+    ord2 = sorted(plot_rows, key=lambda r: (r["zero_row_pct"], r["outlier_6sigma_pct"]))
     y2 = np.arange(len(ord2))
     zr = [r["zero_row_pct"] for r in ord2]
     o6 = [r["outlier_6sigma_pct"] for r in ord2]
@@ -1095,18 +1183,12 @@ def _plot_04_empirical_ccdf(rows: List[Dict[str, Any]], model_name: str, step: i
 
     # Pick 4 signature archetypes for a crisp 2x2 grid
     wanted = [
-        ("ffn.experts.down_proj", "activation", _txt(lang, "SwiGLU 下投影激活 (极端正偏超重尾)", "moe.down_proj | Activation (Extreme +Skew Heavy Tail)")),
-        ("attn.wq_a", "activation", _txt(lang, "Attention wq_a 激活 (负偏 + 通道离群)", "attn.wq_a | Activation (-Skew + Channel Outliers)")),
-        ("ffn.experts.gate_up_proj", "activation_grad", _txt(lang, "MoE gate_up 梯度 (对称超重尾)", "moe.gate_up | Grad (Symmetric Heavy Tail)")),
-        ("ffn.experts.gate_up_proj", "weights", _txt(lang, "MoE 专家权重 (贴近高斯基准)", "moe.gate_up | Weights (Near-Gaussian Baseline)")),
+        ("ffn.experts.down_proj", "activation", "#2563eb", _txt(lang, "moe.down_proj | 激活 (重尾特征)", "moe.down_proj | Activation")),
+        ("attn.wq_a", "activation", "#0284c7", _txt(lang, "attn.wq_a | 激活 (负偏通道离群)", "attn.wq_a | Activation")),
+        ("ffn.experts.gate_up_proj", "activation_grad", "#dc2626", _txt(lang, "moe.gate_up | 梯度 (对称重尾)", "moe.gate_up | Grad")),
+        ("ffn.experts.gate_up_proj", "weights", "#059669", _txt(lang, "moe.gate_up | 权重 (近高斯对照)", "moe.gate_up | Weights")),
     ]
-    selected = []
-    for mod, op, title in wanted:
-        r = next((x for x in rows if x["module"] == mod and x["operand"] == op), None)
-        if r is not None:
-            selected.append((r, title))
-    if not selected:
-        selected = [(r, r["label"]) for r in rows[:4]]
+    selected = [(r, title) for r, _, title in _pick_diverse_archetypes(_select_plot_rows(rows), wanted, n=4)]
 
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.2))
     axes_flat = axes.ravel()
@@ -1161,10 +1243,12 @@ def _plot_05_mxfp8_sqnr_and_crest(rows: List[Dict[str, Any]], model_name: str, s
     import matplotlib.pyplot as plt
     import numpy as np
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, 5.8))
+    plot_rows = _select_plot_rows(rows)
+    fig_h = max(5.8, min(11.5, 0.34 * len(plot_rows) + 1.9))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, fig_h))
 
     # Left: Bidirectional MXFP8 SQNR (exclude FP8-grid >45 dB weights from zoomed scale or cap cleanly with callout)
-    non_wt_or_all = sorted(rows, key=lambda r: (r["operand"] == "weights", r["mxfp8_min_sqnr_db"]))
+    non_wt_or_all = sorted(plot_rows, key=lambda r: (r["operand"] == "weights", r["mxfp8_min_sqnr_db"]))
     y = np.arange(len(non_wt_or_all))
     h = 0.36
     s1 = [r["mxfp8_sqnr_neg1_db"] for r in non_wt_or_all]
@@ -1243,10 +1327,7 @@ def _plot_06_e8m0_and_fp8_grid(
     ]
     plotted = False
     all_xs: List[int] = []
-    for mod, op, col, lbl in picks:
-        match = next((r for r in rows if r["module"] == mod and r["operand"] == op), None)
-        if not match:
-            continue
+    for match, col, lbl in _pick_diverse_archetypes(_select_plot_rows(rows), picks, n=5, require_field="e8m0_hist"):
         eh = (match["_prof"].get("mxfp8_axis_neg1") or {}).get("e8m0_hist") or {}
         if not eh:
             continue
@@ -1268,7 +1349,7 @@ def _plot_06_e8m0_and_fp8_grid(
     else:
         ax1.text(0.5, 0.5, "No E8M0 histogram data", ha="center", va="center", transform=ax1.transAxes)
 
-    # Right: Weights FP8-grid phenomenon across Steps 1 -> 15 -> 30
+    # Right: Weights FP8-grid phenomenon across steps
     wt_rows = dedup_primary_roles([r for r in all_agg if r["precision"] == precision and r["operand"] == "weights"])
     steps = sorted({r["step"] for r in wt_rows})
     mods = sorted({r["module"] for r in wt_rows})
@@ -1276,6 +1357,7 @@ def _plot_06_e8m0_and_fp8_grid(
         x = np.arange(len(mods))
         w = 0.72 / max(len(steps), 1)
         step_cols = ["#0f766e", "#0ea5e9", "#2563eb", "#7c3aed"]
+        max_wt_sqnr = max((r["mxfp8_sqnr_neg1_db"] for r in wt_rows), default=35.0)
         for si, st_val in enumerate(steps):
             vals = []
             for m in mods:
@@ -1287,13 +1369,13 @@ def _plot_06_e8m0_and_fp8_grid(
                 hit = next((r for r in wt_rows if r["module"] == mods[bi] and r["step"] == st_val), None)
                 raw_v = hit["mxfp8_sqnr_neg1_db"] if hit else 0.0
                 lbl_s = f"{raw_v:.0f}" if raw_v >= 99.5 else f"{raw_v:.1f}"
-                ax2.text(b.get_x() + b.get_width() / 2.0, b.get_height() + 1.5, lbl_s, ha="center", va="bottom", fontsize=8.0, color="#1e293b")
+                ax2.text(b.get_x() + b.get_width() / 2.0, b.get_height() + (1.5 if max_wt_sqnr > 45 else 0.7), lbl_s, ha="center", va="bottom", fontsize=8.0, color="#1e293b")
         ax2.axhline(30.5, color="#dc2626", ls="--", lw=1.3, label=_txt(lang, "常规连续高斯权重 (~30.5 dB)", "Continuous Gaussian Weight (~30.5 dB)"))
         ax2.set_xticks(x)
-        ax2.set_xticklabels([MODULE_SHORT.get(m, m) for m in mods])
-        ax2.set_ylim(0, 114)
+        ax2.set_xticklabels([MODULE_SHORT.get(m, m) for m in mods], rotation=20 if len(mods) > 5 else 0, ha="right" if len(mods) > 5 else "center")
+        ax2.set_ylim(0, 114 if max_wt_sqnr > 45 else max(42.0, max_wt_sqnr + 8.0))
         ax2.set_ylabel(_txt(lang, "权重 MXFP8 SQNR (dB, >100 dB 封顶标注真值)", "Weights MXFP8 SQNR (dB, capped at 100 w/ exact label)"))
-        ax2.set_title(_txt(lang, "权重 FP8 离散网格特征及训练步数演进", "Weight FP8-Grid Init Signature (Step Evolution)"))
+        ax2.set_title(_txt(lang, "权重 MXFP8 清晰度：是否命中 FP8 离散网格", "Weight MXFP8 SQNR (FP8-Grid vs Continuous)"))
         ax2.legend(loc="upper left", fontsize=8.3)
     else:
         ax2.text(0.5, 0.5, "No weight profiles available", ha="center", va="center", transform=ax2.transAxes)
@@ -1319,13 +1401,29 @@ def _plot_07_layerwise_profiles(db: Dict[str, Any], model_name: str, precision: 
         ("chan_absmax_max_over_med", True, _txt(lang, "各层按列通道极差 (ChanMax/Med)", "Layer-wise Channel Disparity"), "ChanMax/Med (log)"),
         ("mxfp8_min_sqnr_db", False, _txt(lang, "各层 MXFP8 最低清晰度 (dB)", "Layer-wise Min MXFP8 SQNR (dB)"), "SQNR (dB)"),
     ]
-    series_defs = [
-        ("ffn.experts.down_proj", "activation", "#2563eb", "o", "moe.down | act"),
-        ("attn.wq_a", "activation", "#0284c7", "s", "wq_a | act"),
-        ("ffn.experts.gate_up_proj", "activation_grad", "#dc2626", "^", "moe.gate_up | grad"),
-        ("attn.wq_b", "activation_grad", "#f97316", "v", "wq_b | grad"),
-        ("ffn.experts.down_proj", "activation_grad", "#9333ea", "D", "moe.down | grad"),
+    preferred_series = [
+        ("ffn.experts.down_proj", "activation", "#2563eb", "moe.down | act"),
+        ("attn.wq_a", "activation", "#0284c7", "wq_a | act"),
+        ("ffn.experts.gate_up_proj", "activation_grad", "#dc2626", "moe.gate_up | grad"),
+        ("attn.wq_b", "activation_grad", "#f97316", "wq_b | grad"),
+        ("ffn.experts.down_proj", "activation_grad", "#9333ea", "moe.down | grad"),
     ]
+    markers = ["o", "s", "^", "v", "D", "P"]
+    # Build one representative row per (module, operand) present in lw_rows for model-agnostic picking
+    first_by_mo: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for r in lw_rows:
+        k = (r["module"], r["operand"])
+        if k not in first_by_mo:
+            first_by_mo[k] = r
+    picked_series = _pick_diverse_archetypes(list(first_by_mo.values()), preferred_series, n=5)
+    series_defs = [
+        (r["module"], r["operand"], col, markers[idx % len(markers)], lbl)
+        for idx, (r, col, lbl) in enumerate(picked_series)
+    ]
+
+    # Use evenly spaced categorical x-positions when layer IDs are sparse (e.g. Kimi-K3 L01 & L92 or Qwen L00/L18/L35)
+    sparse_layers = (layers[-1] - layers[0]) > 2 * len(layers)
+    x_map = {lyr: (idx if sparse_layers else lyr) for idx, lyr in enumerate(layers)}
 
     for ax, (field, use_log, title, ylabel) in zip(axes.ravel(), specs):
         for mod, op, col, mk, lbl in series_defs:
@@ -1338,23 +1436,25 @@ def _plot_07_layerwise_profiles(db: Dict[str, Any], model_name: str, precision: 
                         v = max(v, 0.0) + 1.0
                     elif use_log:
                         v = max(v, 1e-9)
-                    xs.append(lyr)
+                    xs.append(x_map[lyr])
                     ys.append(v)
             if xs:
-                ax.plot(xs, ys, marker=mk, ms=5.0, lw=2.0, color=col, label=lbl)
+                ax.plot(xs, ys, marker=mk, ms=5.5, lw=2.1, color=col, label=lbl)
         if use_log:
             ax.set_yscale("log")
         if field == "mxfp8_min_sqnr_db":
             ax.axhline(30.0, color="#64748b", ls="--", lw=1.1, alpha=0.7)
-        ax.set_xticks(layers)
+        ax.set_xticks([x_map[l] for l in layers])
         ax.set_xticklabels([f"L{l:02d}" for l in layers])
+        if sparse_layers:
+            ax.set_xlim(-0.35, len(layers) - 0.65)
         ax.set_xlabel(_txt(lang, "Transformer 层深", "Layer Index"))
         ax.set_ylabel(ylabel)
         ax.set_title(title)
         ax.legend(loc="best", fontsize=8.2)
 
     fig.suptitle(
-        _txt(lang, f"{model_name} 跨层数值特征演进 (Layer 00 → Layer {layers[-1]:02d}, {precision.upper()} Step {step})", f"{model_name} Layer-wise Numerical Evolution ({precision.upper()} Step {step})"),
+        _txt(lang, f"{model_name} 跨层数值特征演进 (L{layers[0]:02d} → L{layers[-1]:02d}, {precision.upper()} Step {step})", f"{model_name} Layer-wise Numerical Evolution ({precision.upper()} Step {step})"),
         fontsize=13.5,
         fontweight="bold",
         y=1.01,
@@ -1370,49 +1470,40 @@ def _plot_08_step_evolution(all_agg: List[Dict[str, Any]], model_name: str, prec
         return None
     import matplotlib.pyplot as plt
 
+    markers = ["o", "^", "s", "D", "v"]
+    latest_rows = [r for r in sub if r["step"] == steps[-1]]
+    grad_pref = [
+        ("attn.wq_a", "activation_grad", "#2563eb", "wq_a | grad"),
+        ("attn.wq_b", "activation_grad", "#dc2626", "wq_b | grad"),
+        ("ffn.experts.down_proj", "activation_grad", "#9333ea", "moe.down | grad"),
+        ("ffn.experts.gate_up_proj", "activation_grad", "#ea580c", "moe.gate_up | grad"),
+    ]
+    grad_candidates = [r for r in latest_rows if "grad" in r["operand"]]
+    grad_series = [
+        (r["module"], r["operand"], col, markers[i % len(markers)], lbl)
+        for i, (r, col, lbl) in enumerate(_pick_diverse_archetypes(grad_candidates or latest_rows, grad_pref, n=4))
+    ]
+    mixed_pref = [
+        ("ffn.experts.down_proj", "activation", "#2563eb", "moe.down | act"),
+        ("attn.wq_a", "activation", "#0284c7", "wq_a | act"),
+        ("attn.wq_b", "activation_grad", "#dc2626", "wq_b | grad"),
+        ("ffn.experts.gate_up_proj", "activation_grad", "#ea580c", "moe.gate_up | grad"),
+        ("ffn.experts.down_proj", "activation_grad", "#9333ea", "moe.down | grad"),
+    ]
+    mixed_series = [
+        (r["module"], r["operand"], col, markers[i % len(markers)], lbl)
+        for i, (r, col, lbl) in enumerate(_pick_diverse_archetypes(latest_rows, mixed_pref, n=5))
+    ]
+
     fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.9))
     panels = [
-        (
-            axes[0],
-            "rms",
-            True,
-            _txt(lang, "训练步数演进：反向梯度量级衰减", "Gradient RMS Decay Across Steps"),
-            "RMS (log)",
-            [
-                ("attn.wq_a", "activation_grad", "#2563eb", "o", "wq_a | grad"),
-                ("attn.wq_b", "activation_grad", "#dc2626", "^", "wq_b | grad"),
-                ("ffn.experts.down_proj", "activation_grad", "#9333ea", "s", "moe.down | grad"),
-                ("ffn.experts.gate_up_proj", "activation_grad", "#ea580c", "D", "moe.gate_up | grad"),
-            ],
-        ),
-        (
-            axes[1],
-            "excess_kurtosis",
-            True,
-            _txt(lang, "训练步数演进：重尾峰度变化", "Heavy-Tail Kurtosis Across Steps"),
-            "Kurtosis + 1 (log)",
-            [
-                ("ffn.experts.down_proj", "activation", "#2563eb", "o", "moe.down | act"),
-                ("attn.wq_a", "activation", "#0284c7", "s", "wq_a | act"),
-                ("attn.wq_b", "activation_grad", "#dc2626", "^", "wq_b | grad"),
-                ("ffn.experts.gate_up_proj", "activation_grad", "#ea580c", "D", "moe.gate_up | grad"),
-            ],
-        ),
-        (
-            axes[2],
-            "mxfp8_min_sqnr_db",
-            False,
-            _txt(lang, "训练步数演进：MXFP8 最低 SQNR", "Min MXFP8 SQNR Across Steps"),
-            "SQNR (dB)",
-            [
-                ("ffn.experts.down_proj", "activation", "#2563eb", "o", "moe.down | act"),
-                ("attn.wq_a", "activation", "#0284c7", "s", "wq_a | act"),
-                ("attn.wq_b", "activation_grad", "#dc2626", "^", "wq_b | grad"),
-                ("ffn.experts.gate_up_proj", "activation_grad", "#ea580c", "D", "moe.gate_up | grad"),
-                ("ffn.experts.down_proj", "activation_grad", "#9333ea", "v", "moe.down | grad"),
-            ],
-        ),
+        (axes[0], "rms", True, _txt(lang, "训练步数演进：反向梯度量级变化", "Gradient RMS Across Steps"), "RMS (log)", grad_series),
+        (axes[1], "excess_kurtosis", True, _txt(lang, "训练步数演进：重尾峰度变化", "Heavy-Tail Kurtosis Across Steps"), "Kurtosis + 1 (log)", mixed_series),
+        (axes[2], "mxfp8_min_sqnr_db", False, _txt(lang, "训练步数演进：MXFP8 最低 SQNR", "Min MXFP8 SQNR Across Steps"), "SQNR (dB)", mixed_series),
     ]
+
+    sparse_steps = (steps[-1] - steps[0]) > 4 * len(steps)
+    sx_map = {st: (idx if sparse_steps else st) for idx, st in enumerate(steps)}
 
     for ax, field, use_log, title, ylabel, series in panels:
         for mod, op, col, mk, lbl in series:
@@ -1425,14 +1516,16 @@ def _plot_08_step_evolution(all_agg: List[Dict[str, Any]], model_name: str, prec
                         v = max(v, 0.0) + 1.0
                     elif use_log:
                         v = max(v, 1e-9)
-                    xs.append(st)
+                    xs.append(sx_map[st])
                     ys.append(v)
             if xs:
                 ax.plot(xs, ys, marker=mk, ms=6.0, lw=2.2, color=col, label=lbl)
         if use_log:
             ax.set_yscale("log")
-        ax.set_xticks(steps)
+        ax.set_xticks([sx_map[s] for s in steps])
         ax.set_xticklabels([f"Step {s}" for s in steps])
+        if sparse_steps:
+            ax.set_xlim(-0.35, len(steps) - 0.65)
         ax.set_ylabel(ylabel)
         ax.set_title(title)
         ax.legend(loc="best", fontsize=8.2)
@@ -1460,7 +1553,7 @@ def _plot_09_moe_routing(db: Dict[str, Any], model_name: str, precision: str, la
     ax = axes[0]
     if moe["all_lengths"]:
         arr = np.array(moe["all_lengths"], dtype=float)
-        bins = min(35, max(12, int(math.sqrt(len(arr)))))
+        bins = min(35, max(8, int(math.sqrt(len(arr)))))
         ax.hist(arr, bins=bins, color="#2563eb", alpha=0.80, edgecolor="#ffffff")
         ax.axvline(float(np.median(arr)), color="#dc2626", ls="--", lw=1.5, label=f"Median={np.median(arr):.0f}")
         ax.axvline(float(np.mean(arr)), color="#059669", ls=":", lw=1.5, label=f"Mean={np.mean(arr):.0f}")
@@ -1493,22 +1586,23 @@ def _plot_09_moe_routing(db: Dict[str, Any], model_name: str, precision: str, la
         ax.set_title(_txt(lang, "MoE 非对齐长度 & 空专家组统计", "MoE Unaligned Lengths & Empty Groups"))
         ax.legend(loc="upper right", fontsize=8.0)
 
-    # Right: Layer-wise MoE imbalance
+    # Right: Layer-wise MoE imbalance (categorical spacing so sparse layers like L01/L46/L92 render cleanly)
     ax = axes[2]
     if moe["layer_summary"]:
         ls = moe["layer_summary"]
         lyrs = [r["layer"] for r in ls]
+        x_pos = np.arange(len(ls))
         imb = [r["mean_imbalance"] for r in ls]
         zgp = [r["zero_grp_pct"] for r in ls]
-        ax.bar(lyrs, imb, color="#0ea5e9", alpha=0.82, label=_txt(lang, "负载不均衡比 (Max/Mean)", "Imbalance (Max/Mean)"))
+        ax.bar(x_pos, imb, width=0.58, color="#0ea5e9", alpha=0.82, label=_txt(lang, "负载不均衡比 (Max/Mean)", "Imbalance (Max/Mean)"))
         ax.axhline(1.0, color="#64748b", ls="--", lw=1.1)
-        ax.set_xticks(lyrs)
+        ax.set_xticks(x_pos)
         ax.set_xticklabels([f"L{l:02d}" for l in lyrs])
         ax.set_ylabel(_txt(lang, "不均衡比 Max/Mean", "Imbalance (Max/Mean)"))
         ax.set_title(_txt(lang, "各层 MoE 路由负载不均衡与空组率", "Per-Layer MoE Imbalance & Empty Rate"))
         ax_r = ax.twinx()
         ax_r.spines["top"].set_visible(False)
-        ax_r.plot(lyrs, zgp, color="#dc2626", marker="o", lw=2.0, label=_txt(lang, "空组率 (%)", "Empty Group (%)"))
+        ax_r.plot(x_pos, zgp, color="#dc2626", marker="o", lw=2.0, label=_txt(lang, "空组率 (%)", "Empty Group (%)"))
         ax_r.set_ylabel(_txt(lang, "空专家组占比 (%)", "Empty Group (%)"), color="#dc2626")
         ax_r.grid(False)
         lines1, lbl1 = ax.get_legend_handles_labels()
@@ -1570,9 +1664,112 @@ def _load_one_dsv41_tensor(raw_root: str, entry_snapshot: str, prec: str, step_d
     return None
 
 
+def _load_tier2_representative_tensors(
+    raw_root: str,
+    entry_snapshot: Optional[str],
+    step: int,
+    raw_layer: str,
+    raw_rank: str,
+    lang: str,
+) -> Tuple[List[Tuple[str, str, str, Any]], Optional[str], str]:
+    """Load up to 4 representative 2D/3D raw tensors from dsv41, ctlab_manifest (Qwen), kimi_gmm (Kimi-K3), or generic dumps."""
+    from .adapters import DeepSeekV41Adapter, detect_adapter
+
+    step_dir = f"step_{step:04d}"
+    snap = entry_snapshot or os.path.join(raw_root, "bf16", "entry_snapshot")
+    if not os.path.isdir(snap):
+        snap = os.path.join(raw_root, "mxfp8", "entry_snapshot")
+
+    # Fast dedicated path for DeepSeek V4.1 .pt layout
+    if os.path.isdir(snap) and (
+        os.path.isdir(os.path.join(raw_root, "bf16", "module_dump"))
+        or os.path.isdir(os.path.join(raw_root, "mxfp8", "module_dump"))
+    ):
+        targets = [
+            ("ffn.experts.down_proj", "activation", _txt(lang, "moe.down_proj 激活", "moe.down_proj Act")),
+            ("attn.wq_a", "activation", _txt(lang, "attn.wq_a 激活 (固定大数列)", "attn.wq_a Act")),
+            ("ffn.experts.gate_up_proj", "activation_grad", _txt(lang, "moe.gate_up 梯度 (按行爆发)", "moe.gate_up Grad")),
+            ("attn.wq_b", "weights", _txt(lang, "attn.wq_b 权重 (均匀对照)", "attn.wq_b Weights")),
+        ]
+        loaded: List[Tuple[str, str, str, Any]] = []
+        for mod, op, title in targets:
+            res = _load_one_dsv41_tensor(raw_root, snap, "bf16", step_dir, raw_rank, raw_layer, mod, op)
+            if res is not None:
+                loaded.append((mod, op, title, res[0]))
+        return loaded, snap, "dsv41"
+
+    # Generic adapter path (Qwen ctlab_manifest, Kimi-K3 kimi_gmm, generic dirs)
+    adapter = detect_adapter(
+        root=raw_root,
+        steps=[step_dir],
+        ranks=[raw_rank],
+        layers=[raw_layer],
+        include_attention=False,
+    )
+    if isinstance(adapter, DeepSeekV41Adapter):
+        return [], None, "dsv41"
+    units = adapter.discover_units()
+    # If requested raw_layer wasn't present (e.g. Kimi-K3 has layer_01/46/92, not layer_00), retry without layer filter
+    if not units:
+        adapter = detect_adapter(root=raw_root, steps=[step_dir], include_attention=False)
+        units = adapter.discover_units()
+    if not units:
+        adapter = detect_adapter(root=raw_root, include_attention=False)
+        units = adapter.discover_units()
+    if not units:
+        return [], None, adapter.format_name
+
+    pool: List[Tuple[str, str, Any]] = []
+    seen_mo: set[Tuple[str, str]] = set()
+    for u in units:
+        for item in adapter.iter_unit_tensors(u, device="cpu"):
+            t = item.tensor
+            if t.ndim < 2 or t.numel() == 0:
+                continue
+            mod = str(item.identity.get("module", "unknown"))
+            op = str(item.identity.get("operand", "unknown"))
+            if (mod, op) in seen_mo:
+                continue
+            seen_mo.add((mod, op))
+            pool.append((mod, op, t.float()))
+        if len(pool) >= 28:
+            break
+
+    # Pick 4 diverse tensors: prioritized activation, second activation or output_activation, activation_grad, weights
+    preferred_pairs = [
+        ("ffn.experts.down_proj", "activation"),
+        ("mlp.down_proj", "activation"),
+        ("self_attn.q_proj", "activation"),
+        ("mlp.gate_proj", "activation"),
+        ("ffn.experts.down_proj", "activation_grad"),
+        ("mlp.down_proj", "activation_grad"),
+        ("mlp.gate_proj", "activation_grad"),
+        ("ffn.experts.down_proj", "weights"),
+        ("mlp.down_proj", "weights"),
+        ("ffn.experts.down_proj", "output_activation"),
+    ]
+    chosen: List[Tuple[str, str, str, Any]] = []
+    used: set[Tuple[str, str]] = set()
+    for mod, op in preferred_pairs:
+        hit = next((x for x in pool if x[0] == mod and x[1] == op), None)
+        if hit is not None and (hit[0], hit[1]) not in used:
+            chosen.append((hit[0], hit[1], short_label(hit[0], hit[1]), hit[2]))
+            used.add((hit[0], hit[1]))
+            if len(chosen) >= 4:
+                break
+    for mod, op, t in pool:
+        if len(chosen) >= 4:
+            break
+        if (mod, op) not in used:
+            chosen.append((mod, op, short_label(mod, op), t))
+            used.add((mod, op))
+    return chosen, None, adapter.format_name
+
+
 def _plot_tier2_raw_xray(
     raw_root: str,
     entry_snapshot: Optional[str],
+    model_name: str,
     step: int,
     raw_layer: str,
     raw_rank: str,
@@ -1580,36 +1777,24 @@ def _plot_tier2_raw_xray(
     out_dir: str,
     dpi: int,
 ) -> Dict[str, str]:
-    """Generate 4 raw-tensor X-ray figures (10..13) directly from extracted DeepSeek .pt dumps."""
+    """Generate raw-tensor X-ray figures (10..13) + 6-format quantization benchmark (00e) for any supported model dump."""
     import matplotlib.pyplot as plt
     import numpy as np
     import torch
 
     from .metrics import pack_ascend_mxfp8, safe_rms
 
-    snap = entry_snapshot or os.path.join(raw_root, "bf16", "entry_snapshot")
-    if not os.path.isdir(snap):
-        snap = os.path.join(raw_root, "mxfp8", "entry_snapshot")
-    if not os.path.isdir(snap):
-        print(f"[viz] Skip Tier 2 raw plots: entry_snapshot not found under {raw_root}")
-        return {}
-
     step_dir = f"step_{step:04d}"
-    targets = [
-        ("ffn.experts.down_proj", "activation", _txt(lang, "moe.down_proj 激活 (固定离群列竖条纹)", "moe.down_proj Act (Fixed Outlier Cols)")),
-        ("attn.wq_a", "activation", _txt(lang, "attn.wq_a 激活 (通道离群条纹)", "attn.wq_a Act (Channel Outliers)")),
-        ("ffn.experts.gate_up_proj", "activation_grad", _txt(lang, "moe.gate_up 梯度 (行突发 + 零行黑带)", "moe.gate_up Grad (Row Bursts + Zero Rows)")),
-        ("attn.wq_b", "weights", _txt(lang, "attn.wq_b 权重 (均匀近高斯对照)", "attn.wq_b Weights (Uniform Contrast)")),
-    ]
-
-    loaded: List[Tuple[str, str, str, Any]] = []
-    for mod, op, title in targets:
-        res = _load_one_dsv41_tensor(raw_root, snap, "bf16", step_dir, raw_rank, raw_layer, mod, op)
-        if res is not None:
-            loaded.append((mod, op, title, res[0]))
-
+    loaded, snap, fmt_name = _load_tier2_representative_tensors(
+        raw_root=raw_root,
+        entry_snapshot=entry_snapshot,
+        step=step,
+        raw_layer=raw_layer,
+        raw_rank=raw_rank,
+        lang=lang,
+    )
     if not loaded:
-        print(f"[viz] Skip Tier 2 raw plots: no .pt tensors found at {step_dir}/{raw_rank}/{raw_layer}")
+        print(f"[viz] Skip Tier 2 raw plots: no 2D/3D tensors found under {raw_root} ({step_dir}/{raw_layer})")
         return {}
 
     out_figs: Dict[str, str] = {}
@@ -1637,7 +1822,7 @@ def _plot_tier2_raw_xray(
         ax.set_ylabel(_txt(lang, "Token / 行维", "Token / Row Dim"))
 
     fig.suptitle(
-        _txt(lang, f"DeepSeek-V4.1 真实张量 2D 数值 X-Ray 热力图 ({step_dir} · {raw_layer} · {raw_rank})", f"DeepSeek-V4.1 Raw Tensor 2D X-Ray Heatmaps ({step_dir} · {raw_layer} · {raw_rank})"),
+        _txt(lang, f"{model_name} 真实张量 2D 数值 X-Ray 热力图 ({step_dir} · {raw_layer} · {raw_rank})", f"{model_name} Raw Tensor 2D X-Ray Heatmaps ({step_dir} · {raw_layer} · {raw_rank})"),
         fontsize=13.5,
         fontweight="bold",
         y=1.01,
@@ -1647,8 +1832,6 @@ def _plot_tier2_raw_xray(
 
     # --- Fig 11: Real Per-Channel AbsMax & Per-Row RMS Curves ---
     fig, axes = plt.subplots(2, 2, figsize=(14.5, 8.8))
-    # Top-left: Channel AbsMax of down_proj act; Top-right: Channel AbsMax of wq_a act
-    # Bottom-left: Row RMS of gate_up grad; Bottom-right: Row RMS of down_proj act
     chan_picks = [(loaded[0], axes[0, 0], "#2563eb"), (loaded[1] if len(loaded) > 1 else loaded[0], axes[0, 1], "#0284c7")]
     for (mod, op, title, ten), ax, col in chan_picks:
         arr = ten.detach().cpu().numpy()
@@ -1666,8 +1849,9 @@ def _plot_tier2_raw_xray(
         ax.set_title(f"{short_label(mod, op)} — " + _txt(lang, "逐通道峰值曲线", "Per-Channel AbsMax Profile"))
         ax.legend(loc="upper right", fontsize=8.3)
 
+    grad_entry = next((x for x in loaded if "grad" in x[1]), loaded[2] if len(loaded) > 2 else loaded[0])
     row_picks = [
-        (loaded[2] if len(loaded) > 2 else loaded[0], axes[1, 0], "#dc2626"),
+        (grad_entry, axes[1, 0], "#dc2626"),
         (loaded[0], axes[1, 1], "#2563eb"),
     ]
     for (mod, op, title, ten), ax, col in row_picks:
@@ -1687,7 +1871,7 @@ def _plot_tier2_raw_xray(
         ax.legend(loc="upper right", fontsize=8.3)
 
     fig.suptitle(
-        _txt(lang, f"DeepSeek-V4.1 真实逐通道峰值与逐行能量曲线 ({step_dir} · {raw_layer})", f"DeepSeek-V4.1 Per-Channel AbsMax & Per-Row RMS ({step_dir} · {raw_layer})"),
+        _txt(lang, f"{model_name} 真实逐通道峰值与逐行能量曲线 ({step_dir} · {raw_layer})", f"{model_name} Per-Channel AbsMax & Per-Row RMS ({step_dir} · {raw_layer})"),
         fontsize=13.5,
         fontweight="bold",
         y=1.01,
@@ -1696,6 +1880,7 @@ def _plot_tier2_raw_xray(
     out_figs["fig11_raw_chan_row"] = _save_fig(fig, os.path.join(out_dir, "figures", "11_raw_channel_and_row_curves.png"), dpi)
 
     # --- Fig 12: Real Block-32 High-Crest Microscope + Quantization Error Scatter ---
+    ten0_lbl = short_label(loaded[0][0], loaded[0][1])
     ten0 = loaded[0][3]
     if ten0.ndim == 3:
         ten0 = ten0[0]
@@ -1728,7 +1913,7 @@ def _plot_tier2_raw_xray(
 
         fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.5, 5.6))
         idx32 = np.arange(32)
-        ax1.bar(idx32 - 0.18, np.maximum(np.abs(bo), y_floor), width=0.36, color="#2563eb", alpha=0.88, label=_txt(lang, "原始 BF16 |x|", "Original BF16 |x|"))
+        ax1.bar(idx32 - 0.18, np.maximum(np.abs(bo), y_floor), width=0.36, color="#2563eb", alpha=0.88, label=_txt(lang, "原始高精度 |x|", "Original |x|"))
         ax1.bar(idx32 + 0.18, np.maximum(np.abs(bd), y_floor), width=0.36, color="#f97316", alpha=0.88, label=_txt(lang, "MXFP8 反量化 |q|", "MXFP8 Dequant |q|"))
         ax1.axhline(sub_thr, color="#d97706", ls="--", lw=1.3, label=f"FP8 subnormal ({sub_thr:.2e})")
         ax1.axhline(zero_thr, color="#dc2626", ls=":", lw=1.4, label=f"FP8 zero-flush ({zero_thr:.2e})")
@@ -1738,8 +1923,8 @@ def _plot_tier2_raw_xray(
         ax1.set_title(
             _txt(
                 lang,
-                f"真实高 Crest 块解剖 (moe.down_proj, Crest={blk_crest:.2f}, E8M0 scale=2^{e8m0_exp})",
-                f"Real High-Crest Block-32 Anatomy (Crest={blk_crest:.2f}, scale=2^{e8m0_exp})",
+                f"真实高 Crest 块解剖 ({ten0_lbl}, Crest={blk_crest:.2f}, E8M0 scale=2^{e8m0_exp})",
+                f"Real High-Crest Block-32 Anatomy ({ten0_lbl}, Crest={blk_crest:.2f}, scale=2^{e8m0_exp})",
             )
         )
         ax1.legend(loc="upper right", fontsize=8.2)
@@ -1765,52 +1950,53 @@ def _plot_tier2_raw_xray(
         ax2.set_ylim(-2, 110)
         ax2.set_xlabel(_txt(lang, "原始幅值 |x| (对数)", "Original Magnitude |x| (log)"))
         ax2.set_ylabel(_txt(lang, "相对量化误差 |x - q| / |x| (%)", "Relative Quant Error (%)"))
-        ax2.set_title(_txt(lang, "moe.down_proj 激活实测 MXFP8 相对误差散点图", "moe.down_proj Activation MXFP8 Relative Error Scatter"))
+        ax2.set_title(_txt(lang, f"{ten0_lbl} 实测 MXFP8 相对误差散点图", f"{ten0_lbl} MXFP8 Relative Error Scatter"))
         ax2.legend(loc="upper right", fontsize=8.2)
 
         fig.tight_layout()
         out_figs["fig12_raw_block32"] = _save_fig(fig, os.path.join(out_dir, "figures", "12_raw_block32_microscope_and_error.png"), dpi)
 
-    # --- Fig 13: Real BF16 vs MXFP8 (dequantized) distribution overlay ---
-    fig, axes = plt.subplots(2, 2, figsize=(14.0, 8.8))
-    any_overlay = False
-    for idx, ax in enumerate(axes.ravel()):
-        if idx >= len(loaded):
-            ax.axis("off")
-            continue
-        mod, op, title, bf_ten = loaded[idx]
-        mx_res = _load_one_dsv41_tensor(raw_root, snap, "mxfp8", step_dir, raw_rank, raw_layer, mod, op)
-        if mx_res is None:
-            ax.text(0.5, 0.5, f"No MXFP8 file for {mod}/{op}", ha="center", va="center", transform=ax.transAxes)
-            continue
-        any_overlay = True
-        bf_a = np.abs(bf_ten.reshape(-1).detach().cpu().numpy())
-        mx_a = np.abs(mx_res[0].reshape(-1).detach().cpu().numpy())
-        bf_nz = np.log10(bf_a[bf_a > 0])
-        mx_nz = np.log10(mx_a[mx_a > 0])
-        if bf_nz.size == 0 or mx_nz.size == 0:
-            continue
-        lo = float(min(np.percentile(bf_nz, 0.2), np.percentile(mx_nz, 0.2)))
-        hi = float(max(np.max(bf_nz), np.max(mx_nz)))
-        bins = np.linspace(lo, hi, 60)
-        ax.hist(bf_nz, bins=bins, density=True, alpha=0.45, color="#2563eb", label=f"BF16 (RMS={float(safe_rms(bf_ten).item()):.2e})")
-        ax.hist(mx_nz, bins=bins, density=True, alpha=0.45, color="#ea580c", label=f"MXFP8 (RMS={float(safe_rms(mx_res[0]).item()):.2e})")
-        ax.set_xlabel("log10(|x|)")
-        ax.set_ylabel(_txt(lang, "概率密度", "Density"))
-        ax.set_title(f"{short_label(mod, op)} — BF16 vs MXFP8 ({step_dir} {raw_layer})")
-        ax.legend(loc="upper left", fontsize=8.3)
+    # --- Fig 13: Real BF16 vs MXFP8 (dequantized) distribution overlay (dsv41 dual-precision only) ---
+    if fmt_name == "dsv41" and snap:
+        fig, axes = plt.subplots(2, 2, figsize=(14.0, 8.8))
+        any_overlay = False
+        for idx, ax in enumerate(axes.ravel()):
+            if idx >= len(loaded):
+                ax.axis("off")
+                continue
+            mod, op, title, bf_ten = loaded[idx]
+            mx_res = _load_one_dsv41_tensor(raw_root, snap, "mxfp8", step_dir, raw_rank, raw_layer, mod, op)
+            if mx_res is None:
+                ax.text(0.5, 0.5, f"No MXFP8 file for {mod}/{op}", ha="center", va="center", transform=ax.transAxes)
+                continue
+            any_overlay = True
+            bf_a = np.abs(bf_ten.reshape(-1).detach().cpu().numpy())
+            mx_a = np.abs(mx_res[0].reshape(-1).detach().cpu().numpy())
+            bf_nz = np.log10(bf_a[bf_a > 0])
+            mx_nz = np.log10(mx_a[mx_a > 0])
+            if bf_nz.size == 0 or mx_nz.size == 0:
+                continue
+            lo = float(min(np.percentile(bf_nz, 0.2), np.percentile(mx_nz, 0.2)))
+            hi = float(max(np.max(bf_nz), np.max(mx_nz)))
+            bins = np.linspace(lo, hi, 60)
+            ax.hist(bf_nz, bins=bins, density=True, alpha=0.45, color="#2563eb", label=f"BF16 (RMS={float(safe_rms(bf_ten).item()):.2e})")
+            ax.hist(mx_nz, bins=bins, density=True, alpha=0.45, color="#ea580c", label=f"MXFP8 (RMS={float(safe_rms(mx_res[0]).item()):.2e})")
+            ax.set_xlabel("log10(|x|)")
+            ax.set_ylabel(_txt(lang, "概率密度", "Density"))
+            ax.set_title(f"{short_label(mod, op)} — BF16 vs MXFP8 ({step_dir} {raw_layer})")
+            ax.legend(loc="upper left", fontsize=8.3)
 
-    if any_overlay:
-        fig.suptitle(
-            _txt(lang, f"DeepSeek-V4.1 独立训练 30 步后分布对照：BF16 vs MXFP8 ({step_dir} · {raw_layer})", f"DeepSeek-V4.1 BF16 vs MXFP8 Distribution Overlay ({step_dir} · {raw_layer})"),
-            fontsize=13.5,
-            fontweight="bold",
-            y=1.01,
-        )
-        fig.tight_layout()
-        out_figs["fig13_bf16_vs_mxfp8"] = _save_fig(fig, os.path.join(out_dir, "figures", "13_raw_bf16_vs_mxfp8_overlay.png"), dpi)
-    else:
-        plt.close(fig)
+        if any_overlay:
+            fig.suptitle(
+                _txt(lang, f"{model_name} 独立训练后分布对照：BF16 vs MXFP8 ({step_dir} · {raw_layer})", f"{model_name} BF16 vs MXFP8 Distribution Overlay ({step_dir} · {raw_layer})"),
+                fontsize=13.5,
+                fontweight="bold",
+                y=1.01,
+            )
+            fig.tight_layout()
+            out_figs["fig13_bf16_vs_mxfp8"] = _save_fig(fig, os.path.join(out_dir, "figures", "13_raw_bf16_vs_mxfp8_overlay.png"), dpi)
+        else:
+            plt.close(fig)
 
     # --- Fig 00e: Universal Multi-Format Quantization Precision Benchmark ---
     from .metrics import safe_sqnr_metrics
@@ -1909,7 +2095,7 @@ def _plot_tier2_raw_xray(
         ax2.legend(loc="upper right", fontsize=7.8, ncol=2)
 
         fig.suptitle(
-            _txt(lang, f"DeepSeek-V4.1 通用多精度格式横评 ({step_dir} · {raw_layer} · 实测张量)", f"DeepSeek-V4.1 Universal Numeric Format Benchmark ({step_dir} · {raw_layer})"),
+            _txt(lang, f"{model_name} 通用多精度格式横评 ({step_dir} · {raw_layer} · 实测张量)", f"{model_name} Universal Numeric Format Benchmark ({step_dir} · {raw_layer})"),
             fontsize=13.5,
             fontweight="bold",
             y=1.02,
@@ -1952,80 +2138,80 @@ FIGURE_META: List[Tuple[str, str, str, str]] = [
     (
         "00e_quant_format_benchmark.png",
         "通用图 0E · 多数值格式精度横评（FP16 / BF16 / INT8 / Per-Tensor FP8 / Per-Row FP8 / MXFP8）",
-        "在同一批真实 DeepSeek 张量上对比 6 种通用低精度格式的 SQNR (dB) 与 Relative L2 Error (%)。",
-        "一图回答“为什么要引入 Block-32 MXFP8”：在强离群张量上 Per-Tensor INT8/FP8 误差飙升，而每 32 元素共享缩放的 MXFP8 能把误差压回 ~3% 以内（~30 dB）；同时暴露 FP16 在 1e-6 梯度下的下溢短板。",
+        "在同一批真实张量上对比 6 种通用低精度格式的 SQNR (dB) 与 Relative L2 Error (%)。",
+        "一图回答“为什么要引入每 32 个数共享缩放的 MXFP8”：在强离群张量上整张量 INT8/FP8 误差飙升，而每 32 个数分块的 MXFP8 能把误差压回 ~3% 以内（~30 dB）；同时暴露 FP16 在极小梯度下的下溢短板。",
     ),
     (
         "01_magnitude_and_exp_spectrum.png",
         "图 1 · 全局量级谱与二进制指数跨度",
         "展示全部算子从 RMS 到 AbsMax 的跨度及二进制 2^e 指数分布。",
-        "DeepSeek-V4.1 各张量横跨 7 个数量级（1e-6 至 11.6，指数跨度超 25 bits），前向激活集中在 0.03~1.06，而反向梯度（wq_b 1e-6、gate_up 3e-6）贴近低精度下溢边缘。",
+        "直观呈现各张量横跨多个数量级的动态跨度：前向激活量级较大，而反向梯度往往贴近低精度下溢边缘。",
     ),
     (
         "02_tail_kurtosis_vs_skewness.png",
         "图 2 · 重尾峰度 vs 偏度四象限",
         "以超额峰度（尖刺重尾）与偏度（正负不对称）定位三大数值族群。",
-        "SwiGLU 下投影激活（moe.down）独占极端正偏超重尾象限；wq_b/gate_up 反向梯度呈对称高尖峰重尾；而 gate_up 激活与权重接近温和正态分布，不可混为一谈。",
+        "区分极端重尾激活、尖峰重尾反向梯度与接近标准钟形分布的权重，避免把不同性格的张量混为一谈。",
     ),
     (
         "03_directional_outliers_chan_vs_row.png",
         "图 3 · 方向性离群（列极差 vs 行爆发）与零行占比",
         "对比按通道极差（ChanMax/Med）、按行爆发（RowMax/Med）与全零行占比。",
-        "前向激活由“少数固定离群通道（列方向）”主导（ChanMax/Med 最高 ~18x，Row 几乎为 1x）；反向梯度由“行爆发 + 连续全零行”主导（行极差大、含显著零行）。",
+        "对比列方向（通道）极差、行方向（词/Token）爆发与整行全零占比，一眼分清前向与反向截然不同的离群方向。",
     ),
     (
         "04_empirical_ccdf_vs_gaussian.png",
         "图 4 · 真实分布极尾衰减曲线（CCDF 至 1e-6）vs 高斯基准",
         "将真实张量按 RMS 标准化后，把正尾、负尾与同 RMS 标准高斯直接叠画对比。",
-        "一眼证明为何“普通高斯随机数据”严重失真：真实 moe.down 激活的正尾可延伸至 50x~70x RMS，而高斯分布在 5x RMS 处已衰减到百万分之一以下。",
+        "一眼证明为何“普通高斯随机数据”容易失真：真实重尾张量的极大值可远超 10×~70× RMS，而高斯分布在 5× RMS 处已衰减到百万分之一以下。",
     ),
     (
         "05_mxfp8_bidirectional_sqnr_crest.png",
         "图 5 · MXFP8 双向轴（ax=-1 vs ax=-2）SQNR 与 Block-32 CrestP99",
         "对比同一张量沿通道轴与 token 轴做 32 元素块量化时的清晰度与块内尖刺。",
-        "量化敏感方向在前反向发生翻转：前向 moe.down 激活怕通道轴（ax=-1），而反向梯度全员怕 token 轴（ax=-2，CrestP99 达 5.2~5.5 逼近理论上限 √32≈5.66）。",
+        "量化敏感方向在前反向发生显著差异：反向梯度普遍怕竖着切块（ax=-2，块内峰值比逼近理论上限 √32≈5.66）。",
     ),
     (
         "06_e8m0_scales_and_fp8_grid_weights.png",
-        "图 6 · Ascend E8M0 共享指数码谱 & 权重 FP8 网格热启动特征",
-        "展示 E8M0 缩放码跨度分布，以及权重在 Step 1→15→30 期间的量化 SQNR 演进。",
-        "DeepSeek 权重实测命中 FP8 离散网格热启动（Step 1 MoE 权重 >340 dB，Step 30 仍高达 ~70 dB、仅 ~12.5% 元素微调离网），与常规连续权重（~30.5 dB）有本质差异。",
+        "图 6 · Ascend E8M0 共享指数码谱 & 权重 MXFP8 清晰度对比",
+        "展示 E8M0 缩放码跨度分布，以及各模块权重在不同步数上的量化 SQNR。",
+        "一眼区分常规连续权重（~30.5 dB）与命中 FP8 离散网格的特殊权重（>40~70 dB），同时呈现 E8M0 缩放码的实际分布范围。",
     ),
     (
         "07_layerwise_depth_profiles.png",
-        "图 7 · 跨层深度演进（Layer 00 → Layer 09）",
+        "图 7 · 跨层深度演进",
         "追踪 RMS、超额峰度、通道极差与 MXFP8 最低 SQNR 随 Transformer 层深的变化。",
-        "展示浅层与深层之间的数值稳定性与离群放大趋势，说明建模与仿真时为何需要同时保留 layer_all 全局画像与 layer_XX 逐层画像。",
+        "展示浅层、中层与末层之间的数值稳定性与离群放大趋势，帮助定位最敏感的层（例如末层梯度大幅萎缩与尖刺暴涨）。",
     ),
     (
         "08_training_step_evolution.png",
-        "图 8 · 训练步数动态演进（Step 1 → 15 → 30）",
-        "对比训练前期 3 个采样点上梯度量级衰减、重尾波动与 MXFP8 SQNR 的稳定性。",
-        "前向激活在 30 步内高度稳态，反向梯度量级随训练快速收敛下降，量化 SQNR 保持稳定（可作为长期稳定性基线）。",
+        "图 8 · 训练步数动态演进",
+        "对比不同采样训练步上梯度量级、重尾波动与 MXFP8 SQNR 的演进轨迹。",
+        "追踪前向激活的稳态特征与反向梯度随训练推进的量级与清晰度变化。",
     ),
     (
         "09_moe_routing_and_alignment.png",
-        "图 9 · MoE 专家路由分布、非对齐块边界与空专家组（8 NPU × 10 层）",
-        "统计全卡全层 MoE 专家分到的 token 数、不均衡比、非 32/64 倍数率与空组率。",
-        "实测专家负载不均衡比 ~2.58x，约 89% 专家长度非 32 倍数、约 8% 为空专家组——直接决定 Ascend grouped E8M0 算子必须严测非对齐与零长度边界。",
+        "图 9 · MoE 专家路由分布、非对齐块边界与空专家组",
+        "统计 MoE 专家分到的 token 数、不均衡比、非 32/64 倍数率与空组率。",
+        "展示 MoE 路由负载不均衡与非 32/64 倍数长度比例，直接指导分组量化与矩阵乘算子的边界测试。",
     ),
     (
         "10_raw_tensor_2d_xray_heatmaps.png",
         "图 10 · 真实张量 2D 数值 X-Ray 热力图",
         "采用 Max-Abs 池化保真绘制真实矩阵的 2D 能量分布，杜绝单列离群被平均模糊。",
-        "汇报最具视觉冲击力的透视图：moe.down/wq_a 激活呈现清晰竖条纹（固定通道离群），gate_up 梯度呈现横条纹（行爆发）与暗带（零行），权重呈均匀背景。",
+        "直观看到真实矩阵里大数是竖条纹（固定列）、横条纹（爆发行）、零散亮点还是均匀背景。",
     ),
     (
         "11_raw_channel_and_row_curves.png",
         "图 11 · 真实单张量逐通道峰值曲线 & 逐行 RMS 曲线",
         "直接画出真实张量的每一列 AbsMax 与每一行 RMS 波形，标出中位数与 Top-5 离群点。",
-        "将 2D 热力图转化为精确的 1D 工程曲线，定量展示少数离群通道如何超出中位数数十倍、以及零行如何以连续区块形式出现。",
+        "将 2D 热力图转化为精确的 1D 工程曲线，定量展示少数大数列超出中位数的倍数以及全零行分布。",
     ),
     (
         "12_raw_block32_microscope_and_error.png",
         "图 12 · 真实高 Crest 32 元素块显微解剖 & MXFP8 误差散点图",
         "挑出真实数据里 P99.9 高 Crest 32 元素块逐元素对比原值与反量化值，并绘出相对误差散点。",
-        "一图讲透 MXFP8 精度损失物理机理：同一 32 元素块内只要出现 1 个超大尖刺，共享 E8M0 指数被迫抬高，导致其余小值跌入 FP8 次正规甚至被清零（100% 误差）。",
+        "一图讲透 MXFP8 精度损失物理机理：同一 32 元素块内只要出现 1 个超大数，共享 E8M0 指数被迫抬高，导致其余小数精度下降甚至被归零。",
     ),
     (
         "13_raw_bf16_vs_mxfp8_overlay.png",
@@ -2269,6 +2455,7 @@ def generate_visualization_suite(
             t2 = _plot_tier2_raw_xray(
                 raw_root=raw_root,
                 entry_snapshot=entry_snapshot,
+                model_name=model_name,
                 step=eff_step,
                 raw_layer=raw_layer,
                 raw_rank=raw_rank,
