@@ -490,11 +490,13 @@ def generate_compact_outlier_figure(
     nrows = len(grid)
     ncols = len(grid[0]) if nrows else 1
 
-    # Compact, PPT-friendly figure dimensions
+    # Compact, PPT-friendly figure dimensions with exact inch-based header budget (prevents legend overlap on 2-row figures)
     tile_w = 2.15 if ncols >= 6 else (2.75 if ncols >= 4 else 3.05)
-    tile_h = 1.72 if nrows >= 4 else (1.92 if nrows == 3 else 2.25)
+    tile_h = 1.72 if nrows >= 4 else (1.92 if nrows == 3 else 2.15)
+    top_in = 1.42  # Guaranteed space for suptitle + 5-item legend + 2-line Row-0 subplot titles
+    bot_in = 0.24
     fig_w = max(8.2, ncols * tile_w + 1.15)
-    fig_h = max(4.6, nrows * tile_h + 1.55)
+    fig_h = max(5.2, nrows * tile_h + top_in + bot_in)
 
     fig, axes = plt.subplots(
         nrows,
@@ -582,6 +584,11 @@ def generate_compact_outlier_figure(
                     rlbl = op_label_map.get(row_keys[r], row_keys[r])
                 ax.set_ylabel(rlbl, fontsize=9.2, fontweight="bold", color="#0f172a", labelpad=6)
 
+    top_frac = 1.0 - (top_in / fig_h)
+    bot_frac = bot_in / fig_h
+    suptitle_y = 1.0 - (0.14 / fig_h)
+    legend_y = 1.0 - (0.50 / fig_h)
+
     # Top title + unified 5-category color legend strip
     fig.suptitle(
         _txt(
@@ -589,9 +596,9 @@ def generate_compact_outlier_figure(
             f"{model_name} 全组件行/列离群特征实测图谱（Step {actual_step} · Layer {actual_layer} · 行=词维度，列=通道维度）",
             f"{model_name} Real-Tensor Row/Col Outlier Overview (Step {actual_step} · Layer {actual_layer} · Row=Token, Col=Channel)",
         ),
-        fontsize=12.5,
+        fontsize=12.2 if ncols <= 3 else 12.5,
         fontweight="bold",
-        y=0.985,
+        y=suptitle_y,
         color="#0f172a",
     )
 
@@ -607,21 +614,23 @@ def generate_compact_outlier_figure(
     fig.legend(
         handles=legend_handles,
         loc="upper center",
-        bbox_to_anchor=(0.48, 0.935),
+        bbox_to_anchor=(0.48, legend_y),
         ncol=5,
         frameon=True,
         facecolor="#ffffff",
         edgecolor="#e2e8f0",
-        fontsize=8.6,
+        fontsize=8.5,
         handlelength=1.4,
-        columnspacing=1.2,
+        columnspacing=1.15,
     )
 
-    # Tight layout leaving neat room for top legend & right shared colorbar
-    fig.subplots_adjust(left=0.065, right=0.915, top=0.845, bottom=0.04, wspace=0.14, hspace=0.34 if ncols >= 6 else 0.30)
+    # Tight layout leaving exact inch-verified breathing room for top legend & right shared colorbar
+    hspace = 0.38 if fmt_name == "kimi_gmm" else (0.34 if ncols >= 6 else 0.28)
+    fig.subplots_adjust(left=0.068, right=0.915, top=top_frac, bottom=bot_frac, wspace=0.14, hspace=hspace)
 
     if im_ref is not None:
-        cax = fig.add_axes([0.93, 0.14, 0.015, 0.66])
+        span_h = top_frac - bot_frac
+        cax = fig.add_axes([0.93, bot_frac + span_h * 0.06, 0.015, span_h * 0.88])
         cbar = fig.colorbar(im_ref, cax=cax)
         cbar.set_ticks([0.0, 0.477, 1.0, 1.35])
         cbar.set_ticklabels(["1×", "3×", "10×", "22×+"])
