@@ -686,6 +686,44 @@ def test_ppt_section_figs_slice_extraction(tmp_path: Path) -> None:
         (185, 92, "BF16"),
     ]
 
+    from llm_operand_toolkit.ppt_section_figs import extract_three_matmul_metrics
+
+    def _bundle(name: str, mod: str, w_shape: list[int], sq_a1: float, sq_a2: float, sq_g1: float, sq_g2: float, sq_w1: float, sq_w2: float):
+        def _r(op: str, sh: list[int], s1: float, s2: float, c1: float, c2: float):
+            return {
+                "module": mod,
+                "operand": op,
+                "shape": str(sh),
+                "rms": 1.0,
+                "mxfp8_sqnr_neg1_db": s1,
+                "mxfp8_sqnr_neg2_db": s2,
+                "crest_p99_neg1": c1,
+                "crest_p99_neg2": c2,
+            }
+        return {
+            "model_name": name,
+            "rows": [
+                _r("activation", [64, 3072], sq_a1, sq_a2, 5.2, 4.6),
+                _r("activation_grad", [64, 3584], sq_g1, sq_g2, 3.3, 5.4),
+                _r("weights", w_shape, sq_w1, sq_w2, 3.4, 3.5),
+            ],
+            "per_layer": [],
+        }
+
+    # DeepSeek/Kimi use [C_in, C_out] weights; Qwen uses [C_out, C_in] weights
+    mm = extract_three_matmul_metrics(
+        _bundle("DeepSeek-V4.1", "ffn.experts.down_proj", [4, 3072, 3584], 29.4, 30.3, 30.5, 29.3, 70.0, 69.8),
+        _bundle("Qwen2.5-3B", "mlp.down_proj", [3584, 3072], 28.9, 30.1, 30.4, 29.2, 30.2, 30.5),
+        _bundle("Kimi-K3", "ffn.experts.down_proj", [4, 3072, 3584], 29.5, 29.5, 30.5, 29.5, 30.7, 30.7),
+    )
+    assert len(mm) == 3
+    assert mm[0]["fwd_min_sqnr"] == 29.4 and mm[0]["dgrad_min_sqnr"] == 30.5 and mm[0]["wgrad_min_sqnr"] == 29.3
+    # Qwen W is [3584, 3072] -> last dim matches X's 3072 -> Fwd uses W ax=-1 (30.2), dgrad uses W ax=-2 (30.5)
+    assert mm[1]["sides_sqnr"][1] == 30.2 and mm[1]["sides_sqnr"][3] == 30.5
+    # DeepSeek W is [4, 3072, 3584] -> Fwd contracts along C_in (ax=-2 = 69.8), dgrad along C_out (ax=-1 = 70.0)
+    assert mm[0]["sides_sqnr"][1] == 69.8 and mm[0]["sides_sqnr"][3] == 70.0
+
+
 
 
 
