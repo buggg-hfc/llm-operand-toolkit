@@ -505,5 +505,51 @@ def test_plot_3d_interactive_html_and_hero_selection(tmp_path: Path) -> None:
     assert sm_s[4][4] < 10.0 and sm_s[4][4] > sm_s[0][0] > 0.0
 
 
+def test_kimi_k3_gmm_adapter_discovery_and_block_reader(tmp_path: Path) -> None:
+    from llm_operand_toolkit.adapters import KimiK3GmmAdapter, _extract_kimi_block_bytes, detect_adapter
+
+    root = tmp_path / "kimi_k3_extracted"
+    for name, step, lyr, mx in [
+        ("step_0001_layer_46", 1, 46, True),
+        ("step_0185_layer_01", 185, 1, True),
+        ("step_0185_layer_92", 185, 92, False),
+    ]:
+        sdir = root / name
+        sdir.mkdir(parents=True)
+        (sdir / "bytes.bin").write_bytes(b"\x01\x02\x03\x04\x05\x06\x07\x08")
+        idx = {
+            "blocks": [[0, 4, "h0"], [4, 4, "h1"]],
+            "identity": {"arm": "T2", "rank": 0, "run": "t2-formal-03", "step": step},
+            "events": [{"id": 0, "phase": "fwd", "pass_id": 0, "layer": lyr, "proj": "down_proj", "mx": mx}],
+        }
+        (sdir / "index.json").write_text(json.dumps(idx), encoding="utf-8")
+
+    # Auto-detect parent directory
+    adp = detect_adapter(str(root))
+    assert isinstance(adp, KimiK3GmmAdapter)
+    assert adp.format_name == "kimi_gmm"
+    assert adp.model_name() == "Kimi-K3"
+    assert len(adp.discover_units()) == 3
+
+    # Step & layer filtering
+    adp_f = detect_adapter(str(root), steps=["step_0185"], layers=["layer_92"])
+    units_f = adp_f.discover_units()
+    assert len(units_f) == 1 and units_f[0].endswith("step_0185_layer_92")
+
+    # Single sample directory auto-detection + block concatenation reader
+    adp_single = detect_adapter(str(root / "step_0185_layer_01"))
+    assert isinstance(adp_single, KimiK3GmmAdapter)
+    assert len(adp_single.discover_units()) == 1
+
+    raw = _extract_kimi_block_bytes(
+        str(root / "step_0185_layer_01" / "bytes.bin"),
+        [[0, 4, "h0"], [4, 4, "h1"]],
+        [1, 0],
+        6,
+    )
+    assert bytes(raw) == b"\x05\x06\x07\x08\x01\x02"
+
+
+
 
 

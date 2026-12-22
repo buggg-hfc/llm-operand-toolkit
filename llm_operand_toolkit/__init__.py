@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-from .adapters import CtlabManifestAdapter, DeepSeekV41Adapter, GenericDirAdapter, detect_adapter
+from .adapters import CtlabManifestAdapter, DeepSeekV41Adapter, GenericDirAdapter, KimiK3GmmAdapter, detect_adapter
 from .comparator import compare_profile_dbs, write_comparison_outputs
 from .plot_3d import build_interactive_3d_html, generate_3d_outlier_visuals
 from .ppt_exporter import build_executive_summary_data, export_executive_presentation
@@ -19,7 +19,7 @@ from .spatial_analyzer import (
 from .universal_stats import METRIC_GLOSSARY, compute_universal_stats
 from .visualizer import export_numeric_tables, generate_visualization_suite
 
-__version__ = "2.5.0"
+__version__ = "2.6.0"
 
 _LAZY_EXPORTS = {
     "OperandGenerator": (".generator", "OperandGenerator"),
@@ -59,6 +59,7 @@ __all__ = [
     "DeepSeekV41Adapter",
     "FP8_SPECS",
     "GenericDirAdapter",
+    "KimiK3GmmAdapter",
     "METRIC_GLOSSARY",
     "OperandGenerator",
     "PRESETS",

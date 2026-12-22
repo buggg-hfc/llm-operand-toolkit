@@ -38,6 +38,9 @@ _PLAIN_TITLE_MAP: Dict[Tuple[str, str], str] = {
     ("attn.wq_a", "weights"): "模型权重 wq_a（平整对照）",
     ("attn.wq_b", "weights"): "模型权重 wq_b（周期起伏对照）",
     ("ffn.experts.down_proj", "weights"): "模型权重 moe.down（平整对照）",
+    ("ffn.experts.down_proj", "output_activation"): "MoE 下投影输出激活",
+    ("ffn.experts.down_proj", "input_grad"): "MoE 下投影输入梯度 (dX)",
+    ("ffn.experts.down_proj", "weight_grad"): "MoE 下投影权重梯度 (dW)",
     ("ffn.experts.gate_up_proj", "weights"): "模型权重 gate_up（平整对照）",
 }
 
@@ -656,8 +659,10 @@ def generate_3d_outlier_visuals(
     model_name = adapter.model_name()
     units = adapter.discover_units()
     if not units and adapter.format_name != "dsv41":
-        adapter = detect_adapter(root=root, fmt=fmt, entry_snapshot=entry_snapshot, layers=None)
+        adapter = detect_adapter(root=root, fmt=fmt, entry_snapshot=entry_snapshot, steps=None, ranks=None, layers=None)
         units = adapter.discover_units()
+        if adapter.format_name == "kimi_gmm" and len(units) > 1:
+            units = units[:1]
     print(f"[3d] Format={adapter.format_name} | Model={model_name} | Loading {len(units)} units on {dev}")
 
     items_by_mo: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -842,7 +847,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     )
     ap.add_argument("--root", required=True, help="Dump root directory (DeepSeek dsv41 or Qwen ctlab_manifest)")
     ap.add_argument("--out-dir", default="./output/dpsk_3d_viz", help="Output directory for 3D PNGs and interactive HTML")
-    ap.add_argument("--format", default="auto", choices=["auto", "dsv41", "ctlab_manifest", "generic"])
+    ap.add_argument("--format", default="auto", choices=["auto", "dsv41", "ctlab_manifest", "kimi_gmm", "generic"])
     ap.add_argument("--precision", default="bf16", help="Precision slice (default: bf16)")
     ap.add_argument("--step", default="step_0030", help="Step directory (default: step_0030)")
     ap.add_argument("--rank", default="rank_0", help="Rank directory (default: rank_0)")

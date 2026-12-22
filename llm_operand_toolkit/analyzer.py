@@ -547,7 +547,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument(
         "--format",
         default="auto",
-        choices=["auto", "dsv41", "ctlab_manifest", "generic"],
+        choices=["auto", "dsv41", "ctlab_manifest", "kimi_gmm", "generic"],
         help="Input dump format (default: auto-detect)",
     )
     ap.add_argument("--model-name", default=None, help="Optional explicit model label recorded in profiles.json")

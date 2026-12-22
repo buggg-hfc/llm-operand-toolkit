@@ -1337,7 +1337,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     )
     ap.add_argument("--root", required=True, help="Dump root directory (DeepSeek dsv41 or Qwen ctlab_manifest)")
     ap.add_argument("--out-dir", default="./output/spatial_analysis", help="Output directory for report, CSV, JSON, and figures")
-    ap.add_argument("--format", default="auto", choices=["auto", "dsv41", "ctlab_manifest", "generic"])
+    ap.add_argument("--format", default="auto", choices=["auto", "dsv41", "ctlab_manifest", "kimi_gmm", "generic"])
     ap.add_argument("--precisions", nargs="+", default=None, help="Filter precisions (e.g. bf16 mxfp8)")
     ap.add_argument("--steps", nargs="+", default=None, help="Filter steps (e.g. step_0001 step_0015 step_0030)")
     ap.add_argument("--ranks", nargs="+", default=None, help="Filter ranks (e.g. rank_0 rank_1)")

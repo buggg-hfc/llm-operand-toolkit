@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-operand-toolkit"
-version = "2.5.0"
+version = "2.6.0"
 description = "General-purpose LLM BF16/MXFP8 operand distribution characterization, cross-model comparison (DeepSeek/Qwen), and configurable synthetic data generator"
 readme = "README.md"
 requires-python = ">=3.9"

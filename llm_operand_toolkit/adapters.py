@@ -22,7 +22,7 @@ import struct
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 
 @dataclass
@@ -729,18 +729,397 @@ class GenericDirAdapter:
             yield TensorItem(tensor=tf, identity=ident)
 
 
+# ---------------------------------------------------------------------------
+# Kimi-K3 GMM binary archive adapter (index.json + bytes.bin)
+# ---------------------------------------------------------------------------
+
+
+def _extract_kimi_block_bytes(
+    bin_path: str,
+    blocks_table: Sequence[Sequence[Any]],
+    block_ids: Sequence[int],
+    nbytes: int,
+) -> bytearray:
+    """Read and concatenate raw byte blocks referenced by one Kimi-K3 ``index.json`` tensor descriptor."""
+    buf = bytearray()
+    with open(bin_path, "rb") as f:
+        for bid in block_ids:
+            off, blen = int(blocks_table[int(bid)][0]), int(blocks_table[int(bid)][1])
+            f.seek(off)
+            buf.extend(f.read(blen))
+    if len(buf) > nbytes:
+        del buf[nbytes:]
+    if len(buf) < nbytes:
+        raise ValueError(f"Short read from {bin_path}: got {len(buf)} bytes, expected {nbytes}")
+    return buf
+
+
+def _read_kimi_tensor(
+    bin_path: str,
+    blocks_table: Sequence[Sequence[Any]],
+    desc: Dict[str, Any],
+):
+    """Decode one Kimi-K3 tensor descriptor from ``bytes.bin`` respecting ``dtype``, ``shape``, and ``stride``."""
+    import torch
+
+    tmeta = desc["tensor"]
+    dtype_str = str(tmeta["dtype"]).split(".")[-1]
+    dtype_map = {
+        "bfloat16": torch.bfloat16,
+        "float16": torch.float16,
+        "float32": torch.float32,
+        "float64": torch.float64,
+        "float8_e4m3fn": torch.float8_e4m3fn,
+        "float8_e5m2": torch.float8_e5m2,
+        "int64": torch.int64,
+        "int32": torch.int32,
+        "int16": torch.int16,
+        "int8": torch.int8,
+        "uint8": torch.uint8,
+        "bool": torch.bool,
+    }
+    if dtype_str not in dtype_map:
+        raise ValueError(f"Unsupported Kimi-K3 tensor dtype: {dtype_str}")
+
+    tdtype = dtype_map[dtype_str]
+    shape = [int(s) for s in tmeta["shape"]]
+    stride = [int(s) for s in tmeta["stride"]] if tmeta.get("stride") is not None else None
+    elem_offset = int(tmeta.get("offset", 0))
+    nbytes = int(tmeta["bytes"])
+
+    buf = _extract_kimi_block_bytes(bin_path, blocks_table, desc["blocks"], nbytes)
+    raw = torch.frombuffer(buf, dtype=tdtype)
+
+    # Expected C-contiguous stride for shape
+    contig: List[int] = [1] * len(shape)
+    for i in range(len(shape) - 2, -1, -1):
+        contig[i] = contig[i + 1] * max(shape[i + 1], 1)
+
+    if (stride is None or stride == contig) and elem_offset == 0:
+        return raw.reshape(shape).clone()
+    return torch.as_strided(raw, size=shape, stride=stride, storage_offset=elem_offset).contiguous().clone()
+
+
+def _inspect_kimi_quantizer_hw(
+    bin_path: str,
+    blocks_table: Sequence[Sequence[Any]],
+    quantizer: Dict[str, Any],
+    x_bf16_active: Any,
+) -> Optional[Dict[str, Any]]:
+    """Inspect real Ascend FP8 payload + E8M0 scale outputs from a Kimi-K3 ``quantizers[]`` record."""
+    import torch
+
+    from .metrics import FP8_SPECS, compute_e8m0_codes
+
+    ret_vals = (quantizer.get("returned") or {}).get("tuple_values") or []
+    if len(ret_vals) < 2:
+        return None
+    kw = quantizer.get("kw") or {}
+    dst_sym = kw.get("dst_type")
+    if isinstance(dst_sym, dict):
+        fp8_name = str(dst_sym.get("dtype_symbol", "float8_e4m3fn"))
+    else:
+        fp8_name = str(ret_vals[0]["tensor"].get("dtype", "float8_e4m3fn"))
+    spec = FP8_SPECS.get(fp8_name)
+    if spec is None:
+        return None
+
+    q_ten = _read_kimi_tensor(bin_path, blocks_table, ret_vals[0])
+    s_u8 = _read_kimi_tensor(bin_path, blocks_table, ret_vals[1]).to(torch.uint8)
+    q_u8 = q_ten.view(torch.uint8)
+    if x_bf16_active.ndim == 2 and q_u8.ndim == 2 and q_u8.shape[0] > x_bf16_active.shape[0]:
+        q_u8 = q_u8[: x_bf16_active.shape[0]]
+
+    if q_u8.numel() == 0:
+        return None
+
+    exact_zero = float(((q_u8 & 0x7F) == 0).float().mean().item())
+    subnormal = float((((q_u8 & spec["exp_mask"]) == 0) & ((q_u8 & spec["mant_mask"]) != 0)).float().mean().item())
+    sat_max = float(((q_u8 & 0x7F) == spec["max_abs_code"]).float().mean().item())
+
+    # Compare actual hardware E8M0 codes against ocp_floor vs ceil directly on the paired BF16 input
+    rule = "ocp_floor"
+    if quantizer.get("api") == "npu_dynamic_mx_quant" and x_bf16_active.ndim == 2 and s_u8.ndim == 3:
+        bs = int(kw.get("block_size", 32))
+        m_act, c_dim = int(x_bf16_active.shape[0]), int(x_bf16_active.shape[1])
+        n_full = c_dim // bs
+        if n_full > 0 and s_u8.shape[0] >= m_act:
+            bmax = x_bf16_active[:, : n_full * bs].float().abs().reshape(m_act, n_full, bs).amax(dim=-1)
+            s_flat = s_u8[:m_act].reshape(m_act, -1)[:, :n_full]
+            valid = (bmax > 0) & (s_flat != 255)
+            if bool(valid.any()):
+                c_floor = compute_e8m0_codes(bmax, fp8_dtype_name=fp8_name, scale_rule="ocp_floor")
+                c_ceil = compute_e8m0_codes(bmax, fp8_dtype_name=fp8_name, scale_rule="ceil")
+                m_floor = float((c_floor[valid] == s_flat[valid]).float().mean().item())
+                m_ceil = float((c_ceil[valid] == s_flat[valid]).float().mean().item())
+                rule = "ocp_floor" if m_floor >= m_ceil else "ceil"
+
+    return {
+        "fp8_dtype": fp8_name,
+        "detected_scale_rule": rule,
+        "raw_fp8_exact_zero_rate": round(exact_zero, 6),
+        "raw_fp8_subnormal_rate": round(subnormal, 6),
+        "raw_fp8_sat_max_rate": round(sat_max, 6),
+    }
+
+
+def _build_kimi_moe_info(x_full: Any, group_ends: List[int]) -> Dict[str, Any]:
+    """Compute MoE group-length & per-expert RMS statistics from cumulative ``group_ends``."""
+    total_rows = int(x_full.shape[0])
+    active_end = group_ends[-1] if group_ends else total_rows
+    lengths: List[int] = []
+    prev = 0
+    for e in group_ends:
+        lengths.append(max(0, e - prev))
+        prev = e
+    mean_len = sum(lengths) / max(len(lengths), 1)
+    exp_rms: List[float] = []
+    st = 0
+    for e in group_ends:
+        if e > st:
+            exp_rms.append(float(x_full[st:e].float().pow(2).mean().sqrt().item()))
+        st = e
+    exp_rms_ratio = (max(exp_rms) / (min(exp_rms) + 1e-12)) if len(exp_rms) >= 2 else 1.0
+    return {
+        "num_groups": len(lengths),
+        "total_rows_with_tail": total_rows,
+        "active_tokens": active_end,
+        "capacity_tail": max(0, total_rows - active_end),
+        "group_lengths": lengths,
+        "imbalance_max_over_mean": round(max(lengths) / max(mean_len, 1e-6), 4),
+        "non_mult32_groups": sum(1 for l in lengths if l % 32 != 0),
+        "non_mult64_groups": sum(1 for l in lengths if l % 64 != 0),
+        "zero_len_groups": sum(1 for l in lengths if l == 0),
+        "per_expert_act_rms_max_over_min": round(exp_rms_ratio, 4),
+    }
+
+
+def _parse_filter_ints(vals: Optional[List[str]]) -> Optional[set[int]]:
+    if not vals:
+        return None
+    out: set[int] = set()
+    for v in vals:
+        digits = "".join(ch for ch in str(v) if ch.isdigit())
+        if digits:
+            out.add(int(digits))
+    return out or None
+
+
+class KimiK3GmmAdapter:
+    """Adapter for Kimi-K3 Ascend GMM binary archives (``index.json`` + ``bytes.bin``)."""
+
+    format_name = "kimi_gmm"
+
+    def __init__(
+        self,
+        root: str,
+        precisions: Optional[List[str]] = None,
+        steps: Optional[List[str]] = None,
+        ranks: Optional[List[str]] = None,
+        layers: Optional[List[str]] = None,
+        include_extra: bool = True,
+        model_label: Optional[str] = None,
+    ):
+        self.root = str(Path(root).resolve())
+        self.precisions = set(precisions) if precisions else None
+        self.step_filter = _parse_filter_ints(steps)
+        self.rank_filter = _parse_filter_ints(ranks)
+        self.layer_filter = _parse_filter_ints(layers)
+        self.include_extra = include_extra
+        self._model_label = model_label
+
+    def model_name(self) -> str:
+        if self._model_label:
+            return self._model_label
+        # Infer cleanly from directory path or default to Kimi-K3
+        low = self.root.lower()
+        if "kimi" in low:
+            return "Kimi-K3"
+        return Path(self.root).name or "Kimi-K3"
+
+    def _find_sample_dirs(self) -> List[Path]:
+        root_p = Path(self.root)
+        if (root_p / "index.json").is_file() and (root_p / "bytes.bin").is_file():
+            return [root_p]
+        found: List[Path] = []
+        for idx_file in sorted(root_p.rglob("index.json")):
+            if (idx_file.parent / "bytes.bin").is_file():
+                found.append(idx_file.parent)
+        return found
+
+    def discover_units(self) -> List[str]:
+        """Return list of extracted Kimi-K3 sample directories (containing ``index.json`` + ``bytes.bin``)."""
+        units: List[str] = []
+        for sdir in self._find_sample_dirs():
+            try:
+                meta = json.loads((sdir / "index.json").read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            ident = meta.get("identity") or {}
+            step = int(ident.get("step", 0))
+            rank = int(ident.get("rank", 0))
+            ev_layers = {int(ev.get("layer", 0)) for ev in (meta.get("events") or [])}
+            if self.step_filter is not None and step not in self.step_filter:
+                continue
+            if self.rank_filter is not None and rank not in self.rank_filter:
+                continue
+            if self.layer_filter is not None and ev_layers and not (ev_layers & self.layer_filter):
+                continue
+            units.append(str(sdir))
+        return units
+
+    def iter_unit_tensors(self, unit_path: str, device: str = "cpu") -> Iterator[TensorItem]:
+        import torch
+
+        sdir = Path(unit_path)
+        idx_path = sdir / "index.json"
+        bin_path = str(sdir / "bytes.bin")
+        data = json.loads(idx_path.read_text(encoding="utf-8"))
+        blocks = data["blocks"]
+        g_ident = data.get("identity") or {}
+        step = int(g_ident.get("step", 0))
+        rank = int(g_ident.get("rank", 0))
+        events = data.get("events") or []
+
+        # Deduplicate activation-checkpoint recompute forward pass (keep pass_id=0 if present)
+        has_fwd_p0 = any(ev.get("phase") == "fwd" and int(ev.get("pass_id", 0)) == 0 for ev in events)
+
+        for ev in events:
+            phase = str(ev.get("phase", "fwd"))
+            pass_id = int(ev.get("pass_id", 0))
+            if phase == "fwd" and pass_id > 0 and has_fwd_p0:
+                continue
+            lyr = int(ev.get("layer", 0))
+            if self.layer_filter is not None and lyr not in self.layer_filter:
+                continue
+
+            proj = str(ev.get("proj", "down_proj"))
+            module = proj if "." in proj else f"ffn.experts.{proj}"
+            mx_enabled = bool(ev.get("mx", False))
+            src = ev.get("source") or {}
+            args = ev.get("args") or {}
+            quants = ev.get("quantizers") or []
+            ret = ev.get("returned") or []
+
+            # Decode group_list -> cumulative group_ends
+            raw_gl: Optional[List[int]] = None
+            gl_desc = args.get("group_list")
+            gl_type = int(args.get("group_list_type", 0) or 0)
+            if isinstance(gl_desc, dict) and "tensor" in gl_desc and "blocks" in gl_desc:
+                raw_gl = [int(v) for v in _read_kimi_tensor(bin_path, blocks, gl_desc).reshape(-1).tolist()]
+
+            def _emit(
+                desc: Optional[Dict[str, Any]],
+                operand: str,
+                role: str,
+                phase_name: str,
+                apply_groups: bool = False,
+                quant_idx: Optional[int] = None,
+            ) -> Optional[TensorItem]:
+                if not isinstance(desc, dict) or "tensor" not in desc or "blocks" not in desc:
+                    return None
+                raw_t = _read_kimi_tensor(bin_path, blocks, desc)
+                raw_dt = str(desc["tensor"].get("dtype", "bfloat16")).split(".")[-1]
+                prec = {"bfloat16": "bf16", "float16": "fp16", "float32": "fp32", "float8_e4m3fn": "mxfp8"}.get(raw_dt, raw_dt)
+                if self.precisions is not None and prec not in self.precisions:
+                    return None
+                if raw_t.numel() == 0:
+                    return None
+
+                x_dev = raw_t.to(device=device, dtype=torch.float32)
+                g_ends: Optional[List[int]] = None
+                m_info: Optional[Dict[str, Any]] = None
+                if apply_groups and raw_gl is not None and x_dev.ndim == 2:
+                    g_ends = normalize_group_ends(raw_gl, int(x_dev.shape[0]), is_already_ends=(gl_type == 0), record={})
+                    if g_ends is not None:
+                        m_info = _build_kimi_moe_info(x_dev, g_ends)
+                        act_end = g_ends[-1]
+                        if 0 < act_end < int(x_dev.shape[0]):
+                            x_dev = x_dev[:act_end].contiguous()
+
+                hw_info = None
+                if mx_enabled and quant_idx is not None and quant_idx < len(quants) and isinstance(quants[quant_idx], dict):
+                    try:
+                        hw_info = _inspect_kimi_quantizer_hw(bin_path, blocks, quants[quant_idx], x_dev.cpu())
+                    except Exception:
+                        hw_info = None
+
+                ident = {
+                    "step": step,
+                    "microbatch": 0,
+                    "rank": rank,
+                    "layer": lyr,
+                    "module": module,
+                    "precision": prec,
+                    "operand": operand,
+                    "consumer_role": role,
+                    "phase": phase_name,
+                    "mx_enabled": mx_enabled,
+                    "arm": g_ident.get("arm"),
+                    "run": g_ident.get("run"),
+                    "consumer_shape": list(raw_t.shape),
+                    "transposed_in_consumer": False,
+                    "source_file": str(idx_path),
+                    "source_format": self.format_name,
+                }
+                return TensorItem(
+                    tensor=x_dev,
+                    identity=ident,
+                    group_ends=g_ends,
+                    moe_info=m_info,
+                    fp8_dtype="float8_e4m3fn",
+                    raw_mxfp8_hw=hw_info,
+                )
+
+            if phase == "fwd":
+                x_desc = src.get("x") or ((args.get("x") or [None])[0] if not mx_enabled else None)
+                w_desc = src.get("w") or ((args.get("weight") or [None])[0] if not mx_enabled else None)
+                for item in (
+                    _emit(x_desc, "activation", "forward", "forward", apply_groups=True, quant_idx=0),
+                    _emit(w_desc, "weights", "forward", "forward", apply_groups=False, quant_idx=None),
+                    _emit(ret[0] if (self.include_extra and ret) else None, "output_activation", "forward", "forward", apply_groups=True, quant_idx=None),
+                ):
+                    if item is not None:
+                        yield item
+            elif phase == "dx":
+                dy_desc = src.get("dy") or ((args.get("x") or [None])[0] if not mx_enabled else None)
+                for item in (
+                    _emit(dy_desc, "activation_grad", "dgrad", "backward", apply_groups=True, quant_idx=0),
+                    _emit(ret[0] if (self.include_extra and ret) else None, "input_grad", "dgrad", "backward", apply_groups=True, quant_idx=None),
+                ):
+                    if item is not None:
+                        yield item
+            elif phase == "dw":
+                if self.include_extra and ret:
+                    item = _emit(ret[0], "weight_grad", "wgrad", "backward", apply_groups=False, quant_idx=None)
+                    if item is not None:
+                        yield item
+
+
+def _is_kimi_gmm_root(root_p: Path) -> bool:
+    if (root_p / "index.json").is_file() and (root_p / "bytes.bin").is_file():
+        return True
+    if root_p.is_dir():
+        for child in root_p.iterdir():
+            if child.is_dir() and (child / "index.json").is_file() and (child / "bytes.bin").is_file():
+                return True
+    return False
+
+
 def detect_adapter(
     root: str,
     fmt: str = "auto",
     **kwargs: Any,
 ):
-    """Instantiate the appropriate adapter for ``root`` (auto-detecting ``ctlab_manifest``, ``dsv41``, or ``generic``)."""
+    """Instantiate the appropriate adapter for ``root`` (auto-detecting ``kimi_gmm``, ``ctlab_manifest``, ``dsv41``, or ``generic``)."""
     root_p = Path(root)
     if fmt == "auto":
         if (root_p.is_file() and root_p.name.endswith(".json")) or (root_p / "manifest.json").is_file():
             fmt = "ctlab_manifest"
         elif (root_p / "bf16" / "module_dump").is_dir() or (root_p / "mxfp8" / "module_dump").is_dir():
             fmt = "dsv41"
+        elif _is_kimi_gmm_root(root_p):
+            fmt = "kimi_gmm"
         else:
             fmt = "generic"
 
@@ -760,6 +1139,16 @@ def detect_adapter(
             include_extra_linear=kwargs.get("include_extra_linear", True),
             include_attention=kwargs.get("include_attention", True),
             layers=kwargs.get("layers"),
+        )
+    if fmt == "kimi_gmm":
+        return KimiK3GmmAdapter(
+            root=root,
+            precisions=kwargs.get("precisions"),
+            steps=kwargs.get("steps"),
+            ranks=kwargs.get("ranks"),
+            layers=kwargs.get("layers"),
+            include_extra=kwargs.get("include_extra", True),
+            model_label=kwargs.get("model_name"),
         )
     if fmt == "generic":
         return GenericDirAdapter(root=root, model_label=kwargs.get("model_name"))
