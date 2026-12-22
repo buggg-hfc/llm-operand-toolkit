@@ -192,3 +192,33 @@ def test_normalize_device_and_1d_bias_and_causal_scores(tmp_path: Path) -> None:
     assert math.isfinite(sf_prof["bf16_metrics"]["sqnr_db"])
     assert math.isfinite(sf_prof["mxfp8_axis_neg1"]["sqnr_db"])
     json.dumps(sf_prof, allow_nan=False)
+
+
+def test_analyzer_markdown_report_per_layer_breakdown(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
+    from llm_operand_toolkit.analyzer import write_markdown_report
+
+    def _entry(lyr: int | str, mx: bool):
+        return {
+            "canonical_shape": [11680, 3072],
+            "identity": {"precision": "bf16", "step": 185, "layer": lyr, "mx_enabled": mx},
+            "global": {"rms": 2.2, "absmax": 32.0, "excess_kurtosis": 11.4, "skewness": 0.0},
+            "structure": {"chan_absmax_max_over_med": 1.6, "row_rms_max_over_med": 1.2},
+            "bf16_metrics": {"sqnr_db": 350.0},
+            "mxfp8_axis_neg1": {"sqnr_db": 29.5, "crest_p50_p90_p99_max": [2.2, 3.5, 5.2, 5.6]},
+            "mxfp8_axis_neg2": {"sqnr_db": 29.5, "crest_p50_p90_p99_max": [2.2, 3.5, 5.2, 5.6]},
+            "distribution_tags": ["high_block32_crest"],
+        }
+
+    agg = {"bf16|step_0185|layer_all|ffn.experts.down_proj|activation|forward": _entry("all", True)}
+    pl = {
+        "bf16|step_0185|layer_01|ffn.experts.down_proj|activation|forward": _entry(1, True),
+        "bf16|step_0185|layer_92|ffn.experts.down_proj|activation|forward": _entry(92, False),
+    }
+    out_md = tmp_path / "analysis_report.md"
+    write_markdown_report(str(out_md), "Kimi-K3", agg, {"ocp_floor": 4}, per_layer_profiles=pl)
+    txt = out_md.read_text(encoding="utf-8")
+    assert "## Per-Layer Breakdown" in txt
+    assert "| `MXFP8` |" in txt
+    assert "| `BF16` |" in txt
+

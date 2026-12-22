@@ -549,6 +549,21 @@ def test_kimi_k3_gmm_adapter_discovery_and_block_reader(tmp_path: Path) -> None:
     )
     assert bytes(raw) == b"\x05\x06\x07\x08\x01\x02"
 
+    # Regression: analyzer passes precisions=None, steps=None, ranks=None by default,
+    # so kimi_gmm must discover ALL steps (including step_0185), while dsv41 keeps its defaults.
+    adp_default = detect_adapter(str(root), precisions=None, steps=None, ranks=None)
+    assert len(adp_default.discover_units()) == 3
+
+    dsv_root = tmp_path / "dsv41_fake"
+    (dsv_root / "bf16" / "entry_snapshot").mkdir(parents=True)
+    (dsv_root / "bf16" / "module_dump").mkdir(parents=True)
+    adp_dsv = detect_adapter(str(dsv_root), precisions=None, steps=None, ranks=None)
+    assert adp_dsv.precisions == ["bf16", "mxfp8"]
+    assert adp_dsv.steps == ["step_0001", "step_0015", "step_0030"]
+    assert adp_dsv.ranks == ["rank_0"]
+
+
+
 
 
 

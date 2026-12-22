@@ -458,6 +458,7 @@ def write_markdown_report(
     model_name: str,
     agg_profiles: Dict[str, Dict[str, Any]],
     detected_rules: Dict[str, int],
+    per_layer_profiles: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> None:
     """Write a concise BF16 + MXFP8 numerical characterization Markdown summary."""
     lines = [
@@ -487,6 +488,35 @@ def write_markdown_report(
             f"{bf.get('sqnr_db', 0.0):.1f} dB | {m1.get('sqnr_db', 0.0):.2f} / {m2.get('sqnr_db', 0.0):.2f} dB | "
             f"{c1:.2f} / {c2:.2f} | `{tags}` |"
         )
+
+    if per_layer_profiles and len(per_layer_profiles) <= 48 and len(per_layer_profiles) > len(agg_profiles):
+        lines += [
+            "",
+            "## Per-Layer Breakdown",
+            "",
+            "| Key | Policy | Shape | RMS | AbsMax | Kurt | Skew | ChanMax/Med | RowMax/Med | MXFP8(-1/-2) | CrestP99(-1/-2) |",
+            "|---|---|---|---:|---:|---:|---:|---:|---:|---|---|",
+        ]
+        for key in sorted(per_layer_profiles.keys()):
+            p = per_layer_profiles[key]
+            ident = p.get("identity", {})
+            g = p["global"]
+            st = p["structure"]
+            m1 = p.get("mxfp8_axis_neg1", {})
+            m2 = p.get("mxfp8_axis_neg2", {})
+            c1 = m1.get("crest_p50_p90_p99_max", [0, 0, 0, 0])[2]
+            c2 = m2.get("crest_p50_p90_p99_max", [0, 0, 0, 0])[2]
+            if "mx_enabled" in ident:
+                policy = "MXFP8" if ident["mx_enabled"] else "BF16"
+            else:
+                policy = str(ident.get("precision", "-")).upper()
+            lines.append(
+                f"| `{key}` | `{policy}` | `{p['canonical_shape']}` | {g['rms']:.3e} | {g['absmax']:.3e} | "
+                f"{g['excess_kurtosis']:.1f} | {g['skewness']:.2f} | "
+                f"{st['chan_absmax_max_over_med']:.1f} | {st['row_rms_max_over_med']:.1f} | "
+                f"{m1.get('sqnr_db', 0.0):.2f} / {m2.get('sqnr_db', 0.0):.2f} dB | {c1:.2f} / {c2:.2f} |"
+            )
+
     Path(out_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -553,9 +583,24 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--model-name", default=None, help="Optional explicit model label recorded in profiles.json")
     ap.add_argument("--entry-snapshot", default=None, help="[dsv41] Path to entry_snapshot dir")
     ap.add_argument("--out-dir", default="./output", help="Output directory for profiles.json and analysis_report.md")
-    ap.add_argument("--precisions", nargs="+", default=["bf16", "mxfp8"], help="[dsv41] Precisions to scan")
-    ap.add_argument("--steps", nargs="+", default=["step_0001", "step_0015", "step_0030"], help="[dsv41] Steps to scan")
-    ap.add_argument("--ranks", nargs="+", default=["rank_0"], help="[dsv41] Ranks to scan")
+    ap.add_argument(
+        "--precisions",
+        nargs="+",
+        default=None,
+        help="Optional precision filter (default: all discovered, or bf16+mxfp8 for dsv41)",
+    )
+    ap.add_argument(
+        "--steps",
+        nargs="+",
+        default=None,
+        help="Optional step filter (default: all discovered steps, or step_0001/0015/0030 for dsv41)",
+    )
+    ap.add_argument(
+        "--ranks",
+        nargs="+",
+        default=None,
+        help="Optional rank filter (default: all discovered ranks, or rank_0 for dsv41)",
+    )
     ap.add_argument("--layers", nargs="*", default=None, help="Optional layer subset, e.g. layer_00 layer_01")
     ap.add_argument("--no-extra-linear", action="store_true", help="[ctlab] Only analyze A/W/dY (skip Y/dA/dW/bias)")
     ap.add_argument("--no-attention", action="store_true", help="[ctlab] Skip 4D self_attn tensors")
@@ -601,7 +646,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             sim_scale_rule = "ocp_floor"
 
     t0 = time.time()
-    multi_rank = isinstance(adapter, DeepSeekV41Adapter) and len(args.ranks) > 1
+    multi_rank = isinstance(adapter, DeepSeekV41Adapter) and len(adapter.ranks) > 1
     per_layer_profiles: Dict[str, Dict[str, Any]] = {}
 
     device_str = normalize_device(args.device)
@@ -662,7 +707,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         json.dump(payload, f, indent=2)
 
     rep_path = os.path.join(args.out_dir, "analysis_report.md")
-    write_markdown_report(rep_path, model_name, agg_profiles, dict(detected_votes))
+    write_markdown_report(rep_path, model_name, agg_profiles, dict(detected_votes), per_layer_profiles)
     print(
         f"[analyze] Done in {time.time() - t0:.1f}s! Wrote:\n"
         f"  - {prof_path} ({len(per_layer_profiles)} per-layer, "

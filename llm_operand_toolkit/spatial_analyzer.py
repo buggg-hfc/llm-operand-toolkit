@@ -602,12 +602,12 @@ def render_spatial_markdown(
         "1. **离群点在哪**：固定通道列、突发 token 行、行列交点，还是随机孤立点？",
         "2. **有没有周期/分段结构**：是否存在 Attention Head / RoPE 周期、SwiGLU Gate-vs-Up 分段分化？",
         "3. **行方向有没有位置规律**：Token-0 首行是否爆发？全零行是否连片集中在尾部？MoE 各专家是否不均？",
-        "4. **32 元素块内是“孤狼”还是“抱团”**：单个离群点拖垮 31 个小值，还是多个离群点相邻抱团？",
-        "5. **离群通道是不是固定“钉子户”**：跨步 / 跨层 / 跨卡 / 跨精度 Top-32 离群列编号重合度有多高？",
+        "4. **每 32 个数分块里，是大数单独出现还是成片出现**：块里只有 1 个超大数（把另外 31 个正常数压糊），还是多个大数靠在一起？",
+        "5. **大数所在的列编号是否固定不变**：跨训练步 / 跨层 / 跨卡 / 跨精度，前 32 个最大列的编号重合度有多高？",
         "",
-        "## 1. 离群点 2D 空间归因与 Block-32 聚集性总表",
+        "## 1. 离群点 2D 空间归因与每 32 个数块内聚集性总表",
         "",
-        "| 模块 / 操作数 | 形状 | 固定列主导% | 爆发行主导% | 交点% | 随机孤立% | Block-32 孤狼率(-1 / -2) | 首行倍数 (Row0/Med) | 列周期 / 前后半比 | 零行位置 |",
+        "| 模块 / 操作数 | 形状 | 固定列主导% | 爆发行主导% | 交点% | 随机孤立% | 块内单点独大占比(-1 / -2) | 首行倍数 (Row0/Med) | 列周期 / 前后半比 | 零行位置 |",
         "|---|---|---:|---:|---:|---:|---|---:|---|---|",
     ]
     for r in summary_rows:
@@ -629,7 +629,7 @@ def render_spatial_markdown(
         "",
         "## 2. 跨步 / 跨层 / 跨卡 / 跨精度 离群通道持久性（Top-32 Jaccard & Spearman）",
         "",
-        "> **读表指南**：Jaccard 越接近 `1.0` 说明“同一批固定通道 ID 反复爆离群（钉子户通道）”；接近 `0` 说明每层/每步离群通道重新洗牌。",
+        "> **读表指南**：Jaccard 越接近 `1.0` 说明“同一批固定列编号反复出现大数”；接近 `0` 说明每层/每步出现大数的列位置重新洗牌。",
         "",
         "| 模块 / 操作数 | 跨步 Step (Jaccard / r) | 跨卡 Rank (Jaccard / r) | 跨精度 BF16↔MXFP8 (Jaccard / r) | 相邻层 Layer (Jaccard / r) |",
         "|---|---|---|---|---|",
@@ -713,16 +713,16 @@ def _plot_spatial_figures(
     h = 0.35
     solo1 = [r["block32_clustering"]["axis_neg1"]["solo_pct"] for r in primary_records]
     solo2 = [r["block32_clustering"]["axis_neg2"]["solo_pct"] for r in primary_records]
-    ax2.barh(y + h / 2, solo1, height=h, color="#dc2626", alpha=0.88, label=_txt(eff_lang, "通道块 ax=-1 孤狼率 (块内仅1尖刺)", "ax=-1 Lone-Wolf Block %"))
-    ax2.barh(y - h / 2, solo2, height=h, color="#f59e0b", alpha=0.88, label=_txt(eff_lang, "Token块 ax=-2 孤狼率 (块内仅1尖刺)", "ax=-2 Lone-Wolf Block %"))
+    ax2.barh(y + h / 2, solo1, height=h, color="#dc2626", alpha=0.88, label=_txt(eff_lang, "按行每32列切块 ax=-1（块内仅1个大数占比）", "ax=-1 Single-Outlier Block %"))
+    ax2.barh(y - h / 2, solo2, height=h, color="#f59e0b", alpha=0.88, label=_txt(eff_lang, "按列每32行切块 ax=-2（块内仅1个大数占比）", "ax=-2 Single-Outlier Block %"))
     for i in range(len(primary_records)):
         ax2.text(solo1[i] + 1.0, y[i] + h / 2, f"{solo1[i]:.0f}%", va="center", fontsize=8.0, color="#b91c1c")
         ax2.text(solo2[i] + 1.0, y[i] - h / 2, f"{solo2[i]:.0f}%", va="center", fontsize=8.0, color="#b45309")
     ax2.set_xlim(0, 114)
     ax2.set_yticks(y)
     ax2.set_yticklabels(labels)
-    ax2.set_xlabel(_txt(eff_lang, "命中离群的 Block-32 中仅含 1 个离群点的比例 (越高越易压糊同块小值)", "Single-Outlier Block-32 Share (%)"))
-    ax2.set_title(_txt(eff_lang, "Block-32 空间聚集性：“孤狼尖刺” vs “抱团离群”", "Block-32 Spatial Clustering (Lone-Wolf vs Clustered)"))
+    ax2.set_xlabel(_txt(eff_lang, "含大数的 32 元素块中“只有 1 个大数”的比例（越高越容易压糊另外 31 个数）", "Single-Outlier Block-32 Share (%)"))
+    ax2.set_title(_txt(eff_lang, "每 32 个数块内分布：单点独大 vs 多个大数相邻", "Block-32 Spatial Clustering (Single vs Clustered)"))
     ax2.legend(loc="lower right", fontsize=8.0)
 
     fig.tight_layout()
@@ -1007,14 +1007,14 @@ def _plot_spatial_figures(
         y_nw = np.arange(len(ordered_nw))[::-1]
         s1 = np.array([r["block32_clustering"]["axis_neg1"]["solo_pct"] for r in ordered_nw])
         s2 = np.array([r["block32_clustering"]["axis_neg2"]["solo_pct"] for r in ordered_nw])
-        ax_bf.barh(y_nw, -s1, color="#dc2626", alpha=0.88, height=0.62, label=_txt(eff_lang, "← 通道块 ax=-1 孤狼率 (%)", "<- ax=-1 Lone-Wolf %"))
-        ax_bf.barh(y_nw, s2, color="#f59e0b", alpha=0.88, height=0.62, label=_txt(eff_lang, "Token块 ax=-2 孤狼率 (%) →", "ax=-2 Lone-Wolf % ->"))
+        ax_bf.barh(y_nw, -s1, color="#dc2626", alpha=0.88, height=0.62, label=_txt(eff_lang, "← 横着切块 ax=-1 块内单点独大率 (%)", "<- ax=-1 Single-Outlier Block %"))
+        ax_bf.barh(y_nw, s2, color="#f59e0b", alpha=0.88, height=0.62, label=_txt(eff_lang, "竖着切块 ax=-2 块内单点独大率 (%) →", "ax=-2 Single-Outlier Block % ->"))
         ax_bf.axvline(0.0, color="#0f172a", lw=1.2)
         if acts and grads:
             split_y = len(grads) - 0.5
             ax_bf.axhline(split_y, color="#64748b", ls="--", lw=1.2)
-            ax_bf.text(-108, split_y + 0.18, _txt(eff_lang, "▲ 前向激活（怕通道块）", "^ Forward (ax=-1 risk)"), fontsize=8.0, color="#b91c1c", fontweight="bold")
-            ax_bf.text(108, split_y - 0.35, _txt(eff_lang, "▼ 反向梯度（怕Token块）", "v Backward (ax=-2 risk)"), ha="right", fontsize=8.0, color="#b45309", fontweight="bold")
+            ax_bf.text(-108, split_y + 0.18, _txt(eff_lang, "▲ 前向激活（怕横着切块 ax=-1）", "^ Forward (ax=-1 risk)"), fontsize=8.0, color="#b91c1c", fontweight="bold")
+            ax_bf.text(108, split_y - 0.35, _txt(eff_lang, "▼ 反向梯度（怕竖着切块 ax=-2）", "v Backward (ax=-2 risk)"), ha="right", fontsize=8.0, color="#b45309", fontweight="bold")
         for i in range(len(ordered_nw)):
             ax_bf.text(-s1[i] - 2.0, y_nw[i], f"{s1[i]:.0f}%", ha="right", va="center", fontsize=8.0, color="#b91c1c", fontweight="bold")
             ax_bf.text(s2[i] + 2.0, y_nw[i], f"{s2[i]:.0f}%", ha="left", va="center", fontsize=8.0, color="#b45309", fontweight="bold")
@@ -1023,8 +1023,8 @@ def _plot_spatial_figures(
         ax_bf.set_xticklabels(["100%", "50%", "0%", "50%", "100%"])
         ax_bf.set_yticks(y_nw)
         ax_bf.set_yticklabels([r["label"] for r in ordered_nw])
-        ax_bf.set_xlabel(_txt(eff_lang, "命中离群的 Block-32 中“仅含 1 个孤狼尖刺”占比 (%)", "Single-Outlier Block-32 Share (%)"))
-        ax_bf.set_title(_txt(eff_lang, "Block-32 孤狼尖刺 90° 镜像反转蝴蝶图", "Block-32 Lone-Wolf 90-Deg Mirror Butterfly"))
+        ax_bf.set_xlabel(_txt(eff_lang, "含大数的 32 元素块中“只有 1 个大数”的占比 (%)", "Single-Outlier Block-32 Share (%)"))
+        ax_bf.set_title(_txt(eff_lang, "前反向每 32 个数块内单点独大率 90° 反转对比", "Block-32 Single-Outlier 90-Deg Mirror Butterfly"))
         ax_bf.legend(loc="lower center", fontsize=8.0, ncol=2)
 
         # Right: Token-0 Burst Factor
@@ -1039,12 +1039,12 @@ def _plot_spatial_figures(
         ax_t0.set_xlim(0, max(t0_vals + [2.0]) * 1.22)
         ax_t0.set_yticks(y_nw)
         ax_t0.set_yticklabels([r["label"] for r in ordered_nw])
-        ax_t0.set_xlabel(_txt(eff_lang, "第 0 行 RMS / 中位数行 RMS (Token-0 首行爆发倍数)", "Row-0 RMS / Median Row RMS"))
-        ax_t0.set_title(_txt(eff_lang, "Token-0 首行爆发：前向平稳 (~1×) vs 反向全员爆发", "Token-0 Burst: Forward (~1x) vs Backward (Attention Sink)"))
+        ax_t0.set_xlabel(_txt(eff_lang, "第 0 行 RMS / 中位数行 RMS (第 0 个词首行放大倍数)", "Row-0 RMS / Median Row RMS"))
+        ax_t0.set_title(_txt(eff_lang, "第 0 行（首词）爆发：前向平稳 (~1×) vs 反向显著放大", "Token-0 Burst: Forward (~1x) vs Backward"))
         ax_t0.legend(loc="lower right", fontsize=8.0)
 
         fig.suptitle(
-            _txt(eff_lang, f"{model_name} 前反向空间方向 90° 翻转与 Token-0 首行爆发图谱", f"{model_name} Forward vs Backward Spatial Flip & Token-0 Burst"),
+            _txt(eff_lang, f"{model_name} 前反向空间方向 90° 翻转与首行爆发图谱", f"{model_name} Forward vs Backward Spatial Flip & Token-0 Burst"),
             fontsize=13.5,
             fontweight="bold",
             y=1.01,
@@ -1058,13 +1058,13 @@ def _plot_spatial_figures(
 _SPATIAL_GALLERY_META: List[Tuple[str, str, str]] = [
     (
         "S5_architecture_fingerprints_rope_swiglu_residual.png",
-        "图 S5 · 四大架构指纹（MLA Q-rope 192/223 周期 · SwiGLU 双胞胎 · 残差超级通道 · 直流偏置）",
-        "一图定格实测最震撼的四项架构规律：wq_b 离群 100% 钉在 Q-rope 边界位、gate_up 梯度按 +2304 成对爆炸、5120 维三模块共享超级通道、wq_b 激活呈恒定直流偏置。",
+        "图 S5 · 四大架构指纹（MLA Q-rope 192/223 周期 · SwiGLU 成对通道 · 残差共用大数列 · 直流偏置）",
+        "一图定格实测最显著的四项架构规律：wq_b 离群集中在 Q-rope 边界位、gate_up 梯度按 +2304 成对爆炸、5120 维三模块共享大数列、wq_b 激活呈恒定正负号偏置。",
     ),
     (
         "S6_forward_vs_backward_mirror_and_token0.png",
-        "图 S6 · Block-32 孤狼 90° 镜像蝴蝶图 & 反向 Token-0 首行爆发",
-        "直观对比前向激活（怕通道块 ax=-1，孤狼 94%~100%）与反向梯度（怕 Token 块 ax=-2，孤狼 77%~97%，且首行全员爆发 3.6×~12.0×）。",
+        "图 S6 · 前反向 Block-32 方向 90° 反转对比 & 反向第 0 行首词爆发",
+        "直观对比前向激活（怕横着切块 ax=-1，单点独大占比高）与反向梯度（怕竖着切块 ax=-2，且第 0 行首词普遍暴涨数倍至十余倍）。",
     ),
     (
         "S1_outlier_decomposition_and_clustering.png",
