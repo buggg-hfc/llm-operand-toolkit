@@ -739,7 +739,7 @@ def test_v3_presets_triplets_and_outlier_patterns() -> None:
         list_triplet_presets,
     )
 
-    assert lot.__version__ == "3.1.0"
+    assert lot.__version__ == "3.2.0"
     assert set(OUTLIER_PATTERNS) == {"col", "row", "dual", "isolated", "uniform"}
     assert len(TRIPLET_PRESETS) == len(list_triplet_presets()) == 8
 
@@ -859,5 +859,74 @@ def test_validation_plotter_helpers(tmp_path: Path) -> None:
     )
     assert Path(html_p).is_file()
     assert "DemoModel" in Path(html_p).read_text(encoding="utf-8")
+
+
+def test_ablation_helpers_and_reports(tmp_path: Path) -> None:
+    from llm_operand_toolkit.ablation import (
+        ABLATION_STRATEGIES,
+        DEFAULT_ABLATION_ORDER,
+        _write_ablation_gallery_html,
+        parse_profile_spec,
+        summarize_ablation_results,
+        write_ablation_markdown,
+    )
+
+    assert len(DEFAULT_ABLATION_ORDER) == 6
+    assert all(s in ABLATION_STRATEGIES for s in DEFAULT_ABLATION_ORDER)
+    assert parse_profile_spec("DeepSeek-V4.1|p.json|bf16|step_0030|layer_00|") == ("DeepSeek-V4.1", "p.json", "bf16|step_0030|layer_00|")
+    assert parse_profile_spec("p.json|bf16|step_0030|") == ("", "p.json", "bf16|step_0030|")
+
+    def _mm(sq_f: float, sq_d: float, sq_w: float, bias_f: float, bias_w: float):
+        return {
+            "fwd": {"mxfp8_sqnr_db": sq_f, "mxfp8_scale_bias_pct": bias_f},
+            "dgrad": {"mxfp8_sqnr_db": sq_d, "mxfp8_scale_bias_pct": bias_f},
+            "wgrad": {"mxfp8_sqnr_db": sq_w, "mxfp8_scale_bias_pct": bias_w},
+        }
+
+    layer_recs = [
+        {
+            "display_label": "DPSK L00 moe.down",
+            "shape": [1024, 2304, 5120],
+            "is_moe": True,
+            "strategies": {
+                "baseline_floor_rne": _mm(29.0, 29.5, 28.0, -1.2, -1.1),
+                "ceil_bwd_sr": _mm(28.5, 29.0, 27.6, -0.02, 0.01),
+                "hadamard32_ceil_bwd_sr": _mm(31.2, 31.0, 30.8, 0.01, -0.01),
+            },
+        }
+    ]
+    drift_recs = [
+        {
+            "display_label": "DPSK L00 moe.down",
+            "steps": [1, 16, 64],
+            "curves": {
+                "baseline_floor_rne": [
+                    {"step": 1, "sqnr_db": 28.0, "rel_l2": 0.0398, "scale_bias_pct": -1.1},
+                    {"step": 16, "sqnr_db": 35.0, "rel_l2": 0.0178, "scale_bias_pct": -1.1},
+                    {"step": 64, "sqnr_db": 36.2, "rel_l2": 0.0155, "scale_bias_pct": -1.1},
+                ],
+                "ceil_bwd_sr": [
+                    {"step": 1, "sqnr_db": 27.6, "rel_l2": 0.0417, "scale_bias_pct": 0.01},
+                    {"step": 16, "sqnr_db": 39.5, "rel_l2": 0.0106, "scale_bias_pct": 0.01},
+                    {"step": 64, "sqnr_db": 45.4, "rel_l2": 0.0054, "scale_bias_pct": 0.0},
+                ],
+                "hadamard32_ceil_bwd_sr": [
+                    {"step": 1, "sqnr_db": 30.8, "rel_l2": 0.0288, "scale_bias_pct": -0.01},
+                    {"step": 16, "sqnr_db": 42.7, "rel_l2": 0.0073, "scale_bias_pct": 0.0},
+                    {"step": 64, "sqnr_db": 48.6, "rel_l2": 0.0037, "scale_bias_pct": 0.0},
+                ],
+            },
+        }
+    ]
+    strats = ["baseline_floor_rne", "ceil_bwd_sr", "hadamard32_ceil_bwd_sr"]
+    summ = summarize_ablation_results(layer_recs, drift_recs, strats)
+    assert summ["best_fwd_sqnr"] == "hadamard32_ceil_bwd_sr"
+    assert summ["best_multistep_drift"] == "hadamard32_ceil_bwd_sr"
+    assert summ["best_low_bias"] == "hadamard32_ceil_bwd_sr"
+
+    md_p = write_ablation_markdown(str(tmp_path / "ablation_report.md"), summ, layer_recs, drift_recs)
+    assert "多步梯度累积漂移" in Path(md_p).read_text(encoding="utf-8")
+    html_p = _write_ablation_gallery_html(str(tmp_path), summ, [("A1", "A1.png", "desc")])
+    assert Path(html_p).is_file()
 
 

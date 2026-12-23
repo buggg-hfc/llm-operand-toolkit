@@ -285,6 +285,75 @@ def compute_spectral_gain(
     return {"fwd": round(g_fwd, 4), "dgrad": round(g_dg, 4)}
 
 
+def make_hadamard_matrix(
+    size: int = 32,
+    device: str | torch.device = "cpu",
+    seed: Optional[int] = 42,
+) -> torch.Tensor:
+    """Return an orthonormal Sylvester Hadamard matrix ``Q`` of shape ``[size, size]`` (``Q @ Q.T = Q.T @ Q = I``).
+
+    When ``seed`` is set, applies a balanced Rademacher sign flip ``Q = diag(s) @ H`` (equal +1/-1 counts)
+    so both single spikes (Crest -> 1.0) and DC-biased blocks flatten cleanly without slot-0 pile-up.
+    """
+    if size < 1 or (size & (size - 1)) != 0:
+        raise ValueError(f"Hadamard size must be a positive power of 2, got {size}")
+    h = torch.ones((1, 1), dtype=torch.float32, device=device)
+    while h.shape[0] < size:
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    h = h / math.sqrt(float(size))
+    if seed is not None and size >= 2:
+        g = torch.Generator(device="cpu").manual_seed(int(seed) & 0x7FFFFFFF)
+        half = size // 2
+        base = torch.cat([torch.ones(half, dtype=torch.float32), -torch.ones(half, dtype=torch.float32)])
+        perm = torch.randperm(size, generator=g)
+        signs = base[perm].to(device=device)
+        h = signs.unsqueeze(1) * h
+    return h
+
+
+def block_hadamard_transform(
+    x: torch.Tensor,
+    axis: int,
+    q_mat: torch.Tensor,
+    group_ends: Optional[Sequence[int]] = None,
+) -> torch.Tensor:
+    """Apply orthonormal block transform ``v -> v @ q_mat`` along ``axis`` (per-expert if ``group_ends`` is given).
+
+    Tail elements shorter than ``q_mat.shape[0]`` are left untouched (identity), preserving exact ``(A Q)(Q^T B) = A B``.
+    """
+    xf = x.float()
+    bsize = int(q_mat.shape[0])
+    ax = axis % xf.ndim
+    q = q_mat.to(device=xf.device, dtype=torch.float32)
+
+    if group_ends is not None:
+        if xf.ndim != 2 or ax != 0:
+            raise ValueError("Grouped block_hadamard_transform requires 2D tensor with axis=0")
+        out = xf.clone()
+        start = 0
+        for end in group_ends:
+            end_i = max(start, min(int(end), int(xf.shape[0])))
+            length = end_i - start
+            n_full = length // bsize
+            if n_full > 0:
+                seg = xf[start : start + n_full * bsize]  # [n_full * B, C]
+                seg_t = seg.reshape(n_full, bsize, xf.shape[1]).transpose(1, 2)  # [n_full, C, B]
+                rot = torch.matmul(seg_t, q).transpose(1, 2).reshape(n_full * bsize, xf.shape[1])
+                out[start : start + n_full * bsize] = rot
+            start = end_i
+        return out
+
+    moved = xf.movedim(ax, -1).contiguous()
+    dim_len = int(moved.shape[-1])
+    n_full = dim_len // bsize
+    if n_full == 0:
+        return xf
+    out_m = moved.clone()
+    head = moved[..., : n_full * bsize].reshape(*moved.shape[:-1], n_full, bsize)
+    out_m[..., : n_full * bsize] = torch.matmul(head, q).reshape(*moved.shape[:-1], n_full * bsize)
+    return out_m.movedim(-1, ax).contiguous()
+
+
 @torch.no_grad()
 def simulate_three_matmul(
     X: torch.Tensor,
@@ -294,12 +363,20 @@ def simulate_three_matmul(
     weight_layout: str = "in_out",
     quant_mode: str = "fp32",
     fp8_dtype: str = "float8_e4m3fn",
+    grad_fp8_dtype: Optional[str] = None,
     scale_rule: str = "ocp_floor",
     block_size: int = 32,
     rounding_mode: str = "rne",
+    bwd_rounding_mode: Optional[str] = None,
+    hadamard_block_size: Optional[int] = None,
+    hadamard_seed: int = 42,
     sr_seed: int = 0,
 ) -> Dict[str, torch.Tensor]:
     """Run Fwd (``Y``), dgrad (``dX``), and wgrad (``dW``) in ``fp32``, ``fp64``, ``bf16``, or simulated ``mxfp8``.
+
+    Supports mixed FP8 formats (``fp8_dtype`` for activations/weights, ``grad_fp8_dtype`` for ``dY``),
+    separate backward rounding (``bwd_rounding_mode="sr"``), and exact orthogonal block Hadamard rotation
+    along each matmul's contraction axis (``hadamard_block_size=32``).
 
     Returns ``{"Y": ..., "dX": ..., "dW": ...}`` where ``dW`` matches ``W``'s layout (``in_out`` or ``out_in``).
     """
@@ -307,37 +384,62 @@ def simulate_three_matmul(
     is_moe = W_io.ndim == 3
     ge_list = [int(e) for e in group_ends] if (is_moe and group_ends is not None) else None
     mode = quant_mode.lower()
+    eff_grad_fp8 = grad_fp8_dtype or fp8_dtype
+    eff_bwd_round = bwd_rounding_mode or rounding_mode
+
+    if hadamard_block_size is not None and int(hadamard_block_size) > 1:
+        q_had = make_hadamard_matrix(int(hadamard_block_size), device=X.device, seed=hadamard_seed)
+        X_fwd_in = block_hadamard_transform(X, axis=-1, q_mat=q_had)
+        W_fwd_in = block_hadamard_transform(W_io, axis=-2, q_mat=q_had)
+        dY_dg_in = block_hadamard_transform(dY, axis=-1, q_mat=q_had)
+        W_dg_in = block_hadamard_transform(W_io, axis=-1, q_mat=q_had)
+        X_wg_in = block_hadamard_transform(X, axis=-2, q_mat=q_had, group_ends=ge_list)
+        dY_wg_in = block_hadamard_transform(dY, axis=-2, q_mat=q_had, group_ends=ge_list)
+    else:
+        X_fwd_in, W_fwd_in = X, W_io
+        dY_dg_in, W_dg_in = dY, W_io
+        X_wg_in, dY_wg_in = X, dY
 
     if mode in ("fp32", "float32"):
-        Y, dX, dW_io = _exec_three_matmul_float(X, W_io, dY, W_io, X, dY, group_ends=ge_list, accum_dtype=torch.float32)
+        Y, dX, dW_io = _exec_three_matmul_float(
+            X_fwd_in, W_fwd_in, dY_dg_in, W_dg_in, X_wg_in, dY_wg_in, group_ends=ge_list, accum_dtype=torch.float32
+        )
     elif mode in ("fp64", "float64"):
-        Y, dX, dW_io = _exec_three_matmul_float(X, W_io, dY, W_io, X, dY, group_ends=ge_list, accum_dtype=torch.float64)
+        Y, dX, dW_io = _exec_three_matmul_float(
+            X_fwd_in, W_fwd_in, dY_dg_in, W_dg_in, X_wg_in, dY_wg_in, group_ends=ge_list, accum_dtype=torch.float64
+        )
     elif mode in ("bf16", "bfloat16"):
-        Xb = X.to(torch.bfloat16).float()
-        Wb = W_io.to(torch.bfloat16).float()
-        dYb = dY.to(torch.bfloat16).float()
-        Y, dX, dW_io = _exec_three_matmul_float(Xb, Wb, dYb, Wb, Xb, dYb, group_ends=ge_list, accum_dtype=torch.float32)
+        Y, dX, dW_io = _exec_three_matmul_float(
+            X_fwd_in.to(torch.bfloat16).float(),
+            W_fwd_in.to(torch.bfloat16).float(),
+            dY_dg_in.to(torch.bfloat16).float(),
+            W_dg_in.to(torch.bfloat16).float(),
+            X_wg_in.to(torch.bfloat16).float(),
+            dY_wg_in.to(torch.bfloat16).float(),
+            group_ends=ge_list,
+            accum_dtype=torch.float32,
+        )
     elif mode == "mxfp8":
         # Contraction-axis Ascend MXFP8 quantization for all 6 operands
         X_fwd_q = pack_ascend_mxfp8(
-            X, axis=-1, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, rounding_mode=rounding_mode, sr_seed=sr_seed + 1
+            X_fwd_in, axis=-1, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, rounding_mode=rounding_mode, sr_seed=sr_seed + 1
         )["dequantized"]
         W_fwd_q = pack_ascend_mxfp8(
-            W_io, axis=-2, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, rounding_mode=rounding_mode, sr_seed=sr_seed + 2
+            W_fwd_in, axis=-2, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, rounding_mode=rounding_mode, sr_seed=sr_seed + 2
         )["dequantized"]
 
         dY_dg_q = pack_ascend_mxfp8(
-            dY, axis=-1, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, rounding_mode=rounding_mode, sr_seed=sr_seed + 3
+            dY_dg_in, axis=-1, fp8_dtype_name=eff_grad_fp8, block_size=block_size, scale_rule=scale_rule, rounding_mode=eff_bwd_round, sr_seed=sr_seed + 3
         )["dequantized"]
         W_dg_q = pack_ascend_mxfp8(
-            W_io, axis=-1, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, rounding_mode=rounding_mode, sr_seed=sr_seed + 4
+            W_dg_in, axis=-1, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, rounding_mode=eff_bwd_round, sr_seed=sr_seed + 4
         )["dequantized"]
 
         X_wg_q = pack_ascend_mxfp8(
-            X, axis=-2, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, group_ends=ge_list, rounding_mode=rounding_mode, sr_seed=sr_seed + 5
+            X_wg_in, axis=-2, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, group_ends=ge_list, rounding_mode=eff_bwd_round, sr_seed=sr_seed + 5
         )["dequantized"]
         dY_wg_q = pack_ascend_mxfp8(
-            dY, axis=-2, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, group_ends=ge_list, rounding_mode=rounding_mode, sr_seed=sr_seed + 6
+            dY_wg_in, axis=-2, fp8_dtype_name=eff_grad_fp8, block_size=block_size, scale_rule=scale_rule, group_ends=ge_list, rounding_mode=eff_bwd_round, sr_seed=sr_seed + 6
         )["dequantized"]
 
         Y, dX, dW_io = _exec_three_matmul_float(
@@ -358,14 +460,21 @@ def eval_three_matmul_precision(
     group_ends: Optional[Sequence[int]] = None,
     weight_layout: str = "in_out",
     fp8_dtype: str = "float8_e4m3fn",
+    grad_fp8_dtype: Optional[str] = None,
     scale_rule: str = "ocp_floor",
     eval_bf16: bool = True,
     rounding_mode: str = "rne",
+    bwd_rounding_mode: Optional[str] = None,
+    hadamard_block_size: Optional[int] = None,
+    hadamard_seed: int = 42,
     sr_seed: int = 0,
+    ref_override: Optional[Dict[str, torch.Tensor]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Evaluate end-to-end Fwd, dgrad, and wgrad precision (SQNR, Rel-L2, bias/variance, spectral gain)."""
-    ref = simulate_three_matmul(
-        X, W, dY, group_ends=group_ends, weight_layout=weight_layout, quant_mode="fp32"
+    ref = (
+        ref_override
+        if ref_override is not None
+        else simulate_three_matmul(X, W, dY, group_ends=group_ends, weight_layout=weight_layout, quant_mode="fp32")
     )
     mx = simulate_three_matmul(
         X,
@@ -375,8 +484,12 @@ def eval_three_matmul_precision(
         weight_layout=weight_layout,
         quant_mode="mxfp8",
         fp8_dtype=fp8_dtype,
+        grad_fp8_dtype=grad_fp8_dtype,
         scale_rule=scale_rule,
         rounding_mode=rounding_mode,
+        bwd_rounding_mode=bwd_rounding_mode,
+        hadamard_block_size=hadamard_block_size,
+        hadamard_seed=hadamard_seed,
         sr_seed=sr_seed,
     )
     bf = (

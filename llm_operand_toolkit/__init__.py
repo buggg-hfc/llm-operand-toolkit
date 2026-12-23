@@ -5,6 +5,14 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from .ablation import (
+    ABLATION_STRATEGIES,
+    DEFAULT_ABLATION_ORDER,
+    evaluate_layer_ablation,
+    run_mxfp8_ablation,
+    simulate_multistep_wgrad_drift,
+    summarize_ablation_results,
+)
 from .adapters import CtlabManifestAdapter, DeepSeekV41Adapter, GenericDirAdapter, KimiK3GmmAdapter, detect_adapter
 from .compact_outlier_plot import classify_outlier_pattern, generate_compact_outlier_figure, plan_compact_grid
 from .comparator import compare_profile_dbs, write_comparison_outputs
@@ -31,7 +39,7 @@ from .universal_stats import METRIC_GLOSSARY, compute_universal_stats
 from .validation_plotter import generate_validation_plots, select_validation_heroes, summarize_validation_fit
 from .visualizer import export_numeric_tables, generate_visualization_suite
 
-__version__ = "3.1.0"
+__version__ = "3.2.0"
 
 _LAZY_EXPORTS = {
     "OperandGenerator": (".generator", "OperandGenerator"),
@@ -40,9 +48,11 @@ _LAZY_EXPORTS = {
     "inject_outliers": (".generator", "inject_outliers"),
     "parse_shape": (".generator", "parse_shape"),
     "run_batch_config": (".generator", "run_batch_config"),
+    "block_hadamard_transform": (".matmul_sim", "block_hadamard_transform"),
     "classify_2d_outlier_pattern": (".matmul_sim", "classify_2d_outlier_pattern"),
     "compute_spectral_gain": (".matmul_sim", "compute_spectral_gain"),
     "eval_three_matmul_precision": (".matmul_sim", "eval_three_matmul_precision"),
+    "make_hadamard_matrix": (".matmul_sim", "make_hadamard_matrix"),
     "quick_spatial_metrics": (".matmul_sim", "quick_spatial_metrics"),
     "simulate_three_matmul": (".matmul_sim", "simulate_three_matmul"),
     "FP8_SPECS": (".metrics", "FP8_SPECS"),
@@ -74,8 +84,10 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "ABLATION_STRATEGIES",
     "BASE_DISTRIBUTIONS",
     "CtlabManifestAdapter",
+    "DEFAULT_ABLATION_ORDER",
     "DeepSeekV41Adapter",
     "FP8_SPECS",
     "GenericDirAdapter",
@@ -89,6 +101,7 @@ __all__ = [
     "TRIPLET_PRESETS",
     "align_marginal_quantiles",
     "analyze_tensor_spatial_features",
+    "block_hadamard_transform",
     "build_executive_summary_data",
     "build_interactive_3d_html",
     "classify_2d_outlier_pattern",
@@ -104,6 +117,7 @@ __all__ = [
     "eval_bf16_metrics",
     "eval_mxfp8_axis_metrics",
     "eval_three_matmul_precision",
+    "evaluate_layer_ablation",
     "expand_ascend_e8m0_scale",
     "expand_outlier_pattern",
     "export_executive_presentation",
@@ -120,19 +134,23 @@ __all__ = [
     "inject_outliers",
     "list_presets",
     "list_triplet_presets",
+    "make_hadamard_matrix",
     "normalize_device",
     "pack_ascend_mxfp8",
     "parse_shape",
     "plan_compact_grid",
     "quick_spatial_metrics",
     "run_batch_config",
+    "run_mxfp8_ablation",
     "run_spatial_analysis",
     "safe_bias_variance_metrics",
     "safe_rms",
     "safe_sqnr_metrics",
     "sample_empirical_cdf",
     "select_validation_heroes",
+    "simulate_multistep_wgrad_drift",
     "simulate_three_matmul",
+    "summarize_ablation_results",
     "summarize_validation_fit",
     "wasserstein_1d",
     "write_comparison_outputs",

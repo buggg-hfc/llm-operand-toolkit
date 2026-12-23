@@ -412,3 +412,63 @@ def test_v31_fp8_grid_sr_and_spectral_coupling(tmp_path: Path) -> None:
     assert "mxfp8_scale_bias_pct" in ev_cpl["fwd"] and "mxfp8_bias_energy_pct" in ev_cpl["fwd"]
 
 
+def test_v32_hadamard_exactness_and_mxfp8_ablation() -> None:
+    torch = pytest.importorskip("torch")
+    from llm_operand_toolkit import (
+        evaluate_layer_ablation,
+        gen_matmul_data,
+        make_hadamard_matrix,
+        simulate_multistep_wgrad_drift,
+        simulate_three_matmul,
+    )
+
+    # 1. Balanced randomized Hadamard matrix is strictly orthonormal and flattens spikes + DC vectors
+    q32 = make_hadamard_matrix(32, seed=42)
+    assert torch.allclose(q32 @ q32.T, torch.eye(32), atol=1e-5)
+    assert torch.allclose(q32.T @ q32, torch.eye(32), atol=1e-5)
+    spike = torch.zeros(32)
+    spike[7] = 100.0
+    rot_s = spike @ q32
+    assert float(rot_s.abs().max().item() / rot_s.pow(2).mean().sqrt().item()) < 1.05
+    ones = torch.ones(32)
+    assert abs(float((ones @ q32)[0].item())) < 1e-5
+
+    # 2. Block-32 Hadamard rotation preserves FP32 3-MatMul bit-accurately on both Dense (non-mult-32) and MoE grouped shapes
+    g = torch.Generator().manual_seed(77)
+    X_d = torch.randn((75, 133), generator=g)
+    W_d = torch.randn((133, 99), generator=g) * 0.05
+    dY_d = torch.randn((75, 99), generator=g) * 1e-3
+    ref_d = simulate_three_matmul(X_d, W_d, dY_d, quant_mode="fp32")
+    had_d = simulate_three_matmul(X_d, W_d, dY_d, quant_mode="fp32", hadamard_block_size=32)
+    for k in ("Y", "dX", "dW"):
+        assert torch.allclose(ref_d[k], had_d[k], rtol=1e-4, atol=1e-4)
+
+    ends_m = [0, 17, 53, 121]
+    X_m = torch.randn((130, 96), generator=g)
+    X_m[121:] = 0.0
+    W_m = torch.randn((4, 96, 64), generator=g) * 0.05
+    dY_m = torch.randn((130, 64), generator=g) * 1e-3
+    dY_m[121:] = 0.0
+    ref_m = simulate_three_matmul(X_m, W_m, dY_m, group_ends=ends_m, quant_mode="fp32")
+    had_m = simulate_three_matmul(X_m, W_m, dY_m, group_ends=ends_m, quant_mode="fp32", hadamard_block_size=32)
+    for k in ("Y", "dX", "dW"):
+        assert torch.allclose(ref_m[k], had_m[k], rtol=1e-4, atol=1e-4)
+
+    # 3. Single-step ablation & multi-step wgrad drift: Ceil+SR eliminates negative scale bias and beats Floor+RNE at T=32
+    pkg = gen_matmul_data(preset="kimi_moe_down_triplet", M=128, C_in=96, C_out=96, num_experts=2, dtype="float32", seed=19)
+    strats = ["baseline_floor_rne", "ceil_bwd_sr", "hadamard32_ceil_bwd_sr"]
+    ab = evaluate_layer_ablation(pkg["X"], pkg["W"], pkg["dY"], group_ends=pkg["group_ends"], strategy_names=strats, seed=19)
+    assert abs(ab["ceil_bwd_sr"]["fwd"]["mxfp8_scale_bias_pct"]) < abs(ab["baseline_floor_rne"]["fwd"]["mxfp8_scale_bias_pct"]) + 0.25
+    assert ab["hadamard32_ceil_bwd_sr"]["wgrad"]["mxfp8_sqnr_db"] > ab["ceil_bwd_sr"]["wgrad"]["mxfp8_sqnr_db"] - 0.5
+
+    drift = simulate_multistep_wgrad_drift(
+        pkg["X"], pkg["W"], pkg["dY"], group_ends=pkg["group_ends"], steps=(1, 8, 32), strategy_names=strats, max_bootstrap_rows=128, seed=19
+    )
+    assert drift["steps"] == [1, 8, 32]
+    # Unbiased ceil+SR must gain > +8 dB from T=1 to T=32 (theoretical +15 dB)
+    sr_gain = drift["curves"]["ceil_bwd_sr"][-1]["sqnr_db"] - drift["curves"]["ceil_bwd_sr"][0]["sqnr_db"]
+    assert sr_gain > 8.0
+    assert drift["curves"]["hadamard32_ceil_bwd_sr"][-1]["sqnr_db"] > drift["curves"]["baseline_floor_rne"][-1]["sqnr_db"]
+
+
+

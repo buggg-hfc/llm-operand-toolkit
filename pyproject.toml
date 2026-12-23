@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-operand-toolkit"
-version = "3.1.0"
+version = "3.2.0"
 description = "General-purpose LLM BF16/MXFP8 operand characterization, cross-model comparison (DeepSeek/Qwen/Kimi), and single/3-MatMul synthetic data generator"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -37,6 +37,7 @@ llm-plot-3d = "llm_operand_toolkit.plot_3d:main"
 llm-plot-compact = "llm_operand_toolkit.compact_outlier_plot:main"
 llm-plot-ppt-sections = "llm_operand_toolkit.ppt_section_figs:main"
 llm-plot-validate = "llm_operand_toolkit.validation_plotter:main"
+llm-ablation = "llm_operand_toolkit.ablation:main"
 
 [tool.setuptools.packages.find]
 include = ["llm_operand_toolkit*"]
