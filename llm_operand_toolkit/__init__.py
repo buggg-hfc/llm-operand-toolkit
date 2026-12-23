@@ -14,6 +14,16 @@ from .ablation import (
     summarize_ablation_results,
 )
 from .adapters import CtlabManifestAdapter, DeepSeekV41Adapter, GenericDirAdapter, KimiK3GmmAdapter, detect_adapter
+from .benchmark import (
+    BENCH_CASES,
+    BENCH_TIERS,
+    BUILTIN_BENCH_OPS,
+    grade_case_result,
+    list_bench_cases,
+    render_bench_markdown,
+    run_precision_bench,
+    summarize_operator_scorecard,
+)
 from .compact_outlier_plot import classify_outlier_pattern, generate_compact_outlier_figure, plan_compact_grid
 from .comparator import compare_profile_dbs, write_comparison_outputs
 from .plot_3d import build_interactive_3d_html, generate_3d_outlier_visuals
@@ -39,7 +49,7 @@ from .universal_stats import METRIC_GLOSSARY, compute_universal_stats
 from .validation_plotter import generate_validation_plots, select_validation_heroes, summarize_validation_fit
 from .visualizer import export_numeric_tables, generate_visualization_suite
 
-__version__ = "3.3.0"
+__version__ = "3.4.0"
 
 _LAZY_EXPORTS = {
     "OperandGenerator": (".generator", "OperandGenerator"),
@@ -88,6 +98,9 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "ABLATION_STRATEGIES",
     "BASE_DISTRIBUTIONS",
+    "BENCH_CASES",
+    "BENCH_TIERS",
+    "BUILTIN_BENCH_OPS",
     "CtlabManifestAdapter",
     "DEFAULT_ABLATION_ORDER",
     "DeepSeekV41Adapter",
@@ -135,7 +148,9 @@ __all__ = [
     "generate_visualization_suite",
     "get_preset",
     "get_triplet_preset",
+    "grade_case_result",
     "inject_outliers",
+    "list_bench_cases",
     "list_presets",
     "list_triplet_presets",
     "make_hadamard_matrix",
@@ -144,8 +159,10 @@ __all__ = [
     "parse_shape",
     "plan_compact_grid",
     "quick_spatial_metrics",
+    "render_bench_markdown",
     "run_batch_config",
     "run_mxfp8_ablation",
+    "run_precision_bench",
     "run_spatial_analysis",
     "safe_bias_variance_metrics",
     "safe_rms",
@@ -155,6 +172,7 @@ __all__ = [
     "simulate_multistep_wgrad_drift",
     "simulate_three_matmul",
     "summarize_ablation_results",
+    "summarize_operator_scorecard",
     "summarize_validation_fit",
     "wasserstein_1d",
     "write_comparison_outputs",

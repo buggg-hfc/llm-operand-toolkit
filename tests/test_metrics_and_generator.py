@@ -477,8 +477,8 @@ def test_v33_auto_spectral_coupling_and_backfill(tmp_path) -> None:
         backfill_module_coupling,
         compute_spectral_gain,
         gen_matmul_data,
-        save_torch_as_npy,
     )
+    from llm_operand_toolkit.adapters import save_torch_as_npy
     from llm_operand_toolkit.analyzer import analyze_single_tensor
 
     # 1. Exact joint target_gamma_fwd + target_gamma_dgrad calibration (dense)
@@ -578,6 +578,69 @@ def test_v33_auto_spectral_coupling_and_backfill(tmp_path) -> None:
     g_auto = compute_spectral_gain(auto_pkg["X"], auto_pkg["W"], auto_pkg["dY"])
     assert abs(g_auto["fwd"] - rec_g_fwd) < 0.15, f"Auto gamma_fwd {g_auto['fwd']} vs {rec_g_fwd}"
     assert abs(g_auto["dgrad"] - rec_g_dg) < 0.15, f"Auto gamma_dgrad {g_auto['dgrad']} vs {rec_g_dg}"
+
+
+def test_v34_precision_bench_end_to_end(tmp_path) -> None:
+    torch = pytest.importorskip("torch")
+    from llm_operand_toolkit import run_precision_bench
+
+    def fp32_ref_mm(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+        return torch.matmul(A.float(), B.float())
+
+    def broken_nan_mm(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
+        out = torch.matmul(A.float(), B.float())
+        out[0, 0] = float("nan")
+        return out
+
+    def leaky_moe_three_mm(X: torch.Tensor, W: torch.Tensor, dY: torch.Tensor, group_ends=None) -> dict:
+        from llm_operand_toolkit.matmul_sim import simulate_three_matmul
+
+        res = simulate_three_matmul(X, W, dY, group_ends=group_ends, quant_mode="fp32")
+        if group_ends and group_ends[-1] < X.shape[0]:
+            res["Y"] = res["Y"].clone()
+            res["Y"][group_ends[-1] :] = 1.0  # deliberate capacity-tail leak
+        return res
+
+    # Run representative subset spanning all 5 tiers in quick mode (fast on CPU)
+    subset_cases = [
+        "dpsk_wq_a_spectral",
+        "kimi_l92_fallback_trigger",
+        "dir_col_outlier_dc",
+        "edge_moe_unaligned_empty",
+        "edge_catastrophic_cancel",
+        "drift_dpsk_moe_wgrad_t32",
+    ]
+    out_dir = str(tmp_path / "bench_out")
+    res = run_precision_bench(
+        {
+            "FP32_Custom2Arg": fp32_ref_mm,
+            "MXFP8_Ceil_SR": "mxfp8_ceil_bwd_sr",
+            "MXFP8_Floor_RNE": "mxfp8_floor_rne",
+            "Broken_NaN": broken_nan_mm,
+            "Leaky_MoE": leaky_moe_three_mm,
+        },
+        cases=subset_cases,
+        quick=True,
+        device="cpu",
+        seed=42,
+        out_dir=out_dir,
+    )
+    sc = res["scorecards"]
+    assert sc["FP32_Custom2Arg"]["verdict"] == "PASS" and sc["FP32_Custom2Arg"]["score_100"] == 100.0
+    assert sc["Broken_NaN"]["verdict"] == "FAIL" and sc["Broken_NaN"]["any_nan_inf"] is True
+    assert sc["Leaky_MoE"]["verdict"] == "FAIL" and sc["Leaky_MoE"]["any_tail_leak"] is True
+    assert sc["MXFP8_Ceil_SR"]["score_100"] >= sc["MXFP8_Floor_RNE"]["score_100"]
+
+    # T5 multi-step drift: Ceil+SR must beat Floor+RNE cleanly
+    drift_sr = next(r for r in res["results"]["MXFP8_Ceil_SR"] if r["id"] == "drift_dpsk_moe_wgrad_t32")
+    drift_fl = next(r for r in res["results"]["MXFP8_Floor_RNE"] if r["id"] == "drift_dpsk_moe_wgrad_t32")
+    assert drift_sr["metrics"]["sqnr_t_db"] > drift_fl["metrics"]["sqnr_t_db"] + 3.0
+
+    # Artifacts saved cleanly
+    assert (tmp_path / "bench_out" / "precision_bench_report.md").is_file()
+    assert (tmp_path / "bench_out" / "precision_bench_results.json").is_file()
+    assert (tmp_path / "bench_out" / "precision_bench_gallery.html").is_file()
+
 
 
 

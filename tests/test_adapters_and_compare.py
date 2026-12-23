@@ -739,9 +739,11 @@ def test_v3_presets_triplets_and_outlier_patterns() -> None:
         list_triplet_presets,
     )
 
-    assert lot.__version__ == "3.3.0"
+    assert lot.__version__ == "3.4.0"
     assert "backfill_module_coupling" in lot.__all__
     assert "compute_module_coupling_from_profiles" in lot.__all__
+    assert "run_precision_bench" in lot.__all__
+    assert "BENCH_CASES" in lot.__all__
     assert set(OUTLIER_PATTERNS) == {"col", "row", "dual", "isolated", "uniform"}
     assert len(TRIPLET_PRESETS) == len(list_triplet_presets()) == 8
 
@@ -930,5 +932,91 @@ def test_ablation_helpers_and_reports(tmp_path: Path) -> None:
     assert "多步梯度累积漂移" in Path(md_p).read_text(encoding="utf-8")
     html_p = _write_ablation_gallery_html(str(tmp_path), summ, [("A1", "A1.png", "desc")])
     assert Path(html_p).is_file()
+
+
+def test_v34_precision_bench_catalog_and_reports(tmp_path: Path) -> None:
+    from llm_operand_toolkit.benchmark import (
+        BENCH_CASES,
+        BENCH_TIERS,
+        BUILTIN_BENCH_OPS,
+        grade_case_result,
+        list_bench_cases,
+        render_bench_markdown,
+        summarize_operator_scorecard,
+        write_bench_gallery_html,
+    )
+    from llm_operand_toolkit.presets import PRESETS, TRIPLET_PRESETS
+
+    # 1. Catalog integrity: 5 tiers summing to 1.0, 18 unique cases, every referenced preset must exist!
+    assert len(BENCH_TIERS) == 5
+    assert abs(sum(t["weight"] for t in BENCH_TIERS.values()) - 1.0) < 1e-9
+    assert len(BENCH_CASES) == len(list_bench_cases()) == 18
+    ids = [c["id"] for c in BENCH_CASES]
+    assert len(set(ids)) == 18
+    assert len(BUILTIN_BENCH_OPS) >= 7
+
+    for c in BENCH_CASES:
+        assert c["tier"] in BENCH_TIERS
+        assert c["kind"] in ("triplet", "triplet_moe_leak", "cancel_pair", "multistep_drift")
+        kw = c["gen_kwargs"]
+        if "preset" in kw:
+            assert kw["preset"] in TRIPLET_PRESETS, f"Missing triplet preset {kw['preset']!r} in case {c['id']}"
+        for sub_k in ("x_spec", "w_spec", "dy_spec"):
+            sub = kw.get(sub_k)
+            if isinstance(sub, dict) and "preset" in sub:
+                assert sub["preset"] in PRESETS, f"Missing preset {sub['preset']!r} in {c['id']}.{sub_k}"
+
+    # 2. Grading rubric: PASS, WARN, FAIL, NaN/Inf, tail-leak
+    c_trip = BENCH_CASES[0]
+    ok_m = {
+        "has_nan_inf": False,
+        "tail_leak_fail": False,
+        "fwd": {"sqnr_db": 30.2, "cosine": 0.9995, "scale_bias_pct": -0.1},
+        "dgrad": {"sqnr_db": 29.8, "cosine": 0.9994, "scale_bias_pct": -0.15},
+        "wgrad": {"sqnr_db": 29.5, "cosine": 0.9993, "scale_bias_pct": -0.05},
+    }
+    assert grade_case_result(c_trip, ok_m, profile="mxfp8")["status"] == "PASS"
+    assert grade_case_result(c_trip, ok_m, profile="bf16")["status"] == "FAIL"
+
+    bias_warn = {**ok_m, "wgrad": {"sqnr_db": 29.5, "cosine": 0.9993, "scale_bias_pct": -2.1}}
+    assert grade_case_result(c_trip, bias_warn, profile="mxfp8")["status"] == "WARN"
+
+    nan_m = {**ok_m, "has_nan_inf": True}
+    assert grade_case_result(c_trip, nan_m, profile="mxfp8")["status"] == "FAIL"
+
+    leak_m = {**ok_m, "tail_leak_fail": True, "tail_leak_max": 0.5}
+    assert grade_case_result(c_trip, leak_m, profile="mxfp8")["status"] == "FAIL"
+
+    # 3. Scorecard aggregation + Markdown + HTML gallery rendering
+    good_rows = [
+        {"id": c["id"], "tier": c["tier"], "status": "PASS", "headline_sqnr_db": 32.0, "headline_bias_pct": 0.05, "reasons": [], "metrics": {"has_nan_inf": False, "tail_leak_fail": False}}
+        for c in BENCH_CASES
+    ]
+    bad_rows = [
+        {"id": c["id"], "tier": c["tier"], "status": "FAIL" if c["tier"] == "T5_multistep_drift" else "WARN", "headline_sqnr_db": 25.5, "headline_bias_pct": -1.8, "reasons": ["drift bias"], "metrics": {"has_nan_inf": False, "tail_leak_fail": False}}
+        for c in BENCH_CASES
+    ]
+    sc_good = summarize_operator_scorecard("mxfp8_ceil_bwd_sr", good_rows)
+    sc_bad = summarize_operator_scorecard("mxfp8_floor_rne", bad_rows)
+    assert sc_good["verdict"] == "PASS" and sc_good["score_100"] == 100.0
+    assert sc_bad["verdict"] == "FAIL" and sc_bad["score_100"] < 65.0
+
+    payload = {
+        "profile": "mxfp8",
+        "quick": True,
+        "elapsed_sec": 1.2,
+        "num_cases": 18,
+        "cases": [{"id": c["id"], "tier": c["tier"], "kind": c["kind"], "title": c["title"], "short": c["short"]} for c in BENCH_CASES],
+        "op_order": ["mxfp8_ceil_bwd_sr", "mxfp8_floor_rne"],
+        "op_labels": {"mxfp8_ceil_bwd_sr": "MXFP8 Ceil+SR", "mxfp8_floor_rne": "MXFP8 Floor+RNE"},
+        "scorecards": {"mxfp8_ceil_bwd_sr": sc_good, "mxfp8_floor_rne": sc_bad},
+        "results": {"mxfp8_ceil_bwd_sr": good_rows, "mxfp8_floor_rne": bad_rows},
+    }
+    md = render_bench_markdown(payload)
+    assert "LLM-Precision-Bench 算子精度回归测评报告" in md
+    assert "MXFP8 Ceil+SR" in md and "drift_dpsk_moe_wgrad_t32" in md
+    html_p = write_bench_gallery_html(str(tmp_path), payload, [("B1", "B1.png", "desc")])
+    assert Path(html_p).is_file() and "LLM-Precision-Bench" in Path(html_p).read_text(encoding="utf-8")
+
 
 

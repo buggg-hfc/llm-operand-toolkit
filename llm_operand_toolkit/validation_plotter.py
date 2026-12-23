@@ -1064,6 +1064,22 @@ def generate_validation_plots(
         f"| mean ΔSQNR(-1/-2)={summary['mean_dsqnr_neg1_db']:.2f}/{summary['mean_dsqnr_neg2_db']:.2f} dB "
         f"(vs Gaussian {summary['gauss_mean_dsqnr_neg1_db']:.2f}/{summary['gauss_mean_dsqnr_neg2_db']:.2f} dB)"
     )
+    if matmul_records:
+        mm_pass = sum(1 for m in matmul_records if m["status"] == "PASS")
+        mean_df = sum(m["d_fwd"] for m in matmul_records) / len(matmul_records)
+        mean_dd = sum(m["d_dgrad"] for m in matmul_records) / len(matmul_records)
+        mean_dw = sum(m["d_wgrad"] for m in matmul_records) / len(matmul_records)
+        print(
+            f"[plot-validate] Level-4 3-MatMul ({mm_pass}/{len(matmul_records)} PASS, "
+            f"auto_coupling={auto_spectral_coupling}): "
+            f"mean ΔFwd={mean_df:.2f} dB | Δdgrad={mean_dd:.2f} dB | Δwgrad={mean_dw:.2f} dB"
+        )
+        for m in matmul_records:
+            print(
+                f"  - {m['short_label']:32s} γ_fwd(R/S)={m['fwd_spectral_gain_r']:.2f}/{m['fwd_spectral_gain_s']:.2f} "
+                f"γ_dg(R/S)={m['dgrad_spectral_gain_r']:.2f}/{m['dgrad_spectral_gain_s']:.2f} "
+                f"ΔFwd={m['d_fwd']:.2f} Δdg={m['d_dgrad']:.2f} Δwg={m['d_wgrad']:.2f} dB -> {m['status']}"
+            )
     print(f"[plot-validate] Saved {len(figures_meta)} PNGs + gallery: {html_path}")
     return payload
 
