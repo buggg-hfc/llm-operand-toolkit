@@ -396,8 +396,8 @@ def test_v31_fp8_grid_sr_and_spectral_coupling(tmp_path: Path) -> None:
     assert abs(real_w_sqnr - syn_w_sqnr) < 2.5
 
     # 3. Subspace spectral coupling boosts Fwd spectral_gain & output SQNR while preserving X and rms(W)
-    pkg_iso = gen_matmul_data(preset="dpsk_wqa_triplet", M=128, C_in=256, C_out=128, dtype="float32", seed=33, spectral_coupling=0.0)
-    pkg_cpl = gen_matmul_data(preset="dpsk_wqa_triplet", M=128, C_in=256, C_out=128, dtype="float32", seed=33, spectral_coupling=0.5, spectral_rank=16)
+    pkg_iso = gen_matmul_data(preset="dpsk_attn_wqa_triplet", M=128, C_in=256, C_out=128, dtype="float32", seed=33, spectral_coupling=0.0)
+    pkg_cpl = gen_matmul_data(preset="dpsk_attn_wqa_triplet", M=128, C_in=256, C_out=128, dtype="float32", seed=33, spectral_coupling=0.5, spectral_rank=16)
     assert torch.equal(pkg_iso["X"], pkg_cpl["X"])
     rms_w0 = float(pkg_iso["W"].pow(2).mean().sqrt().item())
     rms_w1 = float(pkg_cpl["W"].pow(2).mean().sqrt().item())
