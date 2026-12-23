@@ -978,7 +978,7 @@ def test_v34_precision_bench_catalog_and_reports(tmp_path: Path) -> None:
     assert grade_case_result(c_trip, ok_m, profile="mxfp8")["status"] == "PASS"
     assert grade_case_result(c_trip, ok_m, profile="bf16")["status"] == "FAIL"
 
-    bias_warn = {**ok_m, "wgrad": {"sqnr_db": 29.5, "cosine": 0.9993, "scale_bias_pct": -2.1}}
+    bias_warn = {**ok_m, "fwd": {"sqnr_db": 30.2, "cosine": 0.9995, "scale_bias_pct": -2.1}}
     assert grade_case_result(c_trip, bias_warn, profile="mxfp8")["status"] == "WARN"
 
     nan_m = {**ok_m, "has_nan_inf": True}

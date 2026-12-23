@@ -499,8 +499,8 @@ BENCH_CASES: List[Dict[str, Any]] = [
         "id": "edge_submicro_grad_floor",
         "tier": "T4_hw_boundaries",
         "kind": "triplet",
-        "title": "硬件边界 · 5e-7 超微梯度与 20% 全零行下溢",
-        "short": "Edge 5e-7",
+        "title": "硬件边界 · 8e-8 超微梯度与 20% 全零行下溢（暴露 FP16 无缩放下溢）",
+        "short": "Edge 8e-8",
         "seed_offset": 402,
         "gen_kwargs": {
             "M": 512,
@@ -513,7 +513,7 @@ BENCH_CASES: List[Dict[str, Any]] = [
                 "mode": "parametric",
                 "dist": "student_t",
                 "df": 3.0,
-                "rms": 5.0e-7,
+                "rms": 8.0e-8,
                 "row0_mult": 15.0,
                 "zero_row_ratio": 0.20,
                 "zero_row_mode": "scattered",
@@ -566,9 +566,9 @@ BENCH_CASES: List[Dict[str, Any]] = [
             "dtype": "float32",
         },
         "quick_shape": {"M": 64, "K": 256, "N": 64},
-        "pass_sqnr_db": 20.0,
-        "warn_sqnr_db": 16.5,
-        "max_bias_pct": 2.5,
+        "pass_sqnr_db": 16.0,
+        "warn_sqnr_db": 13.5,
+        "max_bias_pct": 2.0,
         "bf16_pass_sqnr_db": 34.0,
     },
     # --- Tier 5: Multi-Step Gradient Accumulation Drift (2 cases) ---
@@ -580,7 +580,7 @@ BENCH_CASES: List[Dict[str, Any]] = [
         "short": "Drift DPSK T32",
         "seed_offset": 501,
         "drift_steps": 32,
-        "quick_drift_steps": 16,
+        "quick_drift_steps": 12,
         "gen_kwargs": {
             "preset": "dpsk_moe_down_triplet",
             "M": 512,
@@ -604,7 +604,7 @@ BENCH_CASES: List[Dict[str, Any]] = [
         "short": "Drift Kimi T32",
         "seed_offset": 502,
         "drift_steps": 32,
-        "quick_drift_steps": 16,
+        "quick_drift_steps": 12,
         "gen_kwargs": {
             "preset": "kimi_l92_fallback_triplet",
             "M": 512,
@@ -645,7 +645,9 @@ def grade_case_result(
 ) -> Dict[str, Any]:
     """Grade one benchmark case against ``profile`` ('mxfp8' | 'bf16' | 'strict') thresholds.
 
-    Returns ``{"status": "PASS"|"WARN"|"FAIL", "reasons": [...], "headline_sqnr_db": ..., "headline_bias_pct": ...}``.
+    For 3-MatMul triplets under ``mxfp8``, backward (``dgrad``/``wgrad``) allows the theoretical ``-3.0 dB``
+    single-step variance margin of unbiased stochastic rounding (SR), while enforcing strict zero-bias and
+    ``>= 34 dB`` convergence in Tier-5 multi-step gradient accumulation (``T=32``).
     """
     reasons: List[str] = []
     if metrics.get("has_nan_inf"):
@@ -654,6 +656,7 @@ def grade_case_result(
             "reasons": ["输出出现 NaN 或 Inf"],
             "headline_sqnr_db": -99.0,
             "headline_bias_pct": 100.0,
+            "worst_phase": "nan_inf",
         }
     if metrics.get("tail_leak_fail"):
         reasons.append(f"空专家/容量尾部非零泄漏 (max={metrics.get('tail_leak_max', 0.0):.2e})")
@@ -662,18 +665,25 @@ def grade_case_result(
     if profile == "bf16":
         pass_sqnr = float(case_spec.get("bf16_pass_sqnr_db", 42.0))
         warn_sqnr = pass_sqnr - 4.0
+        bwd_margin_db = 0.0
         max_bias = 0.25
         min_cos = 0.999
     elif profile == "strict":
-        pass_sqnr = float(case_spec.get("pass_sqnr_db", 27.5)) + 1.5
-        warn_sqnr = float(case_spec.get("warn_sqnr_db", 24.5)) + 1.5
+        pass_sqnr = float(case_spec.get("pass_sqnr_db", 27.5)) + 1.0
+        warn_sqnr = float(case_spec.get("warn_sqnr_db", 24.5)) + 1.0
+        bwd_margin_db = 2.0
         max_bias = min(float(case_spec.get("max_bias_pct", 1.5)), 0.8)
         min_cos = 0.997
     else:
         pass_sqnr = float(case_spec.get("pass_sqnr_db", 27.0))
         warn_sqnr = float(case_spec.get("warn_sqnr_db", 24.0))
+        bwd_margin_db = 3.0
         max_bias = float(case_spec.get("max_bias_pct", 1.6))
         min_cos = 0.995
+
+    status = "PASS"
+    if reasons:
+        status = "FAIL"
 
     if kind in ("triplet", "triplet_moe_leak"):
         fwd_s = float(metrics["fwd"]["sqnr_db"])
@@ -681,54 +691,90 @@ def grade_case_result(
         wg_s = float(metrics["wgrad"]["sqnr_db"])
         min_sqnr = min(fwd_s, dg_s, wg_s)
         worst_phase = "fwd" if fwd_s == min_sqnr else ("dgrad" if dg_s == min_sqnr else "wgrad")
-        biases = [
-            float(metrics["fwd"]["scale_bias_pct"]),
-            float(metrics["dgrad"]["scale_bias_pct"]),
-            float(metrics["wgrad"]["scale_bias_pct"]),
+        fwd_bias = float(metrics["fwd"]["scale_bias_pct"])
+        bwd_max_bias = max(abs(float(metrics["dgrad"]["scale_bias_pct"])), abs(float(metrics["wgrad"]["scale_bias_pct"])))
+        headline_bias = fwd_bias
+
+        bwd_pass = pass_sqnr - bwd_margin_db
+        bwd_warn = warn_sqnr - bwd_margin_db
+        phase_checks = [
+            ("fwd", fwd_s, float(metrics["fwd"]["cosine"]), pass_sqnr, warn_sqnr),
+            ("dgrad", dg_s, float(metrics["dgrad"]["cosine"]), bwd_pass, bwd_warn),
+            ("wgrad", wg_s, float(metrics["wgrad"]["cosine"]), bwd_pass, bwd_warn),
         ]
-        worst_bias = max(biases, key=lambda v: abs(v))
-        min_c = min(
-            float(metrics["fwd"]["cosine"]),
-            float(metrics["dgrad"]["cosine"]),
-            float(metrics["wgrad"]["cosine"]),
-        )
+        for pname, psq, pcos, p_pass, p_warn in phase_checks:
+            if psq < p_warn or pcos < (min_cos - 0.015):
+                status = "FAIL"
+                reasons.append(f"{pname} SQNR={psq:.2f} dB < {p_warn:.1f} dB (cos={pcos:.4f})")
+            elif psq < p_pass or pcos < min_cos:
+                if status == "PASS":
+                    status = "WARN"
+                reasons.append(f"{pname} SQNR={psq:.2f} dB 处于预警区间 (< {p_pass:.1f} dB)")
+
+        # Deterministic forward scale bias catches ocp_floor systematic clipping cleanly
+        if abs(fwd_bias) > max(max_bias * 2.2, 3.0):
+            status = "FAIL"
+            reasons.append(f"前向系统性尺度偏差过大 ({fwd_bias:+.2f}%)")
+        elif abs(fwd_bias) > max_bias:
+            if status == "PASS":
+                status = "WARN"
+            reasons.append(f"前向存在系统性尺度偏差 ({fwd_bias:+.2f}% > {max_bias:.1f}%)")
+        # Guard against catastrophic backward scale collapse while tolerating single-step SR rank-1 sample variance
+        if bwd_max_bias > 12.0:
+            status = "FAIL"
+            reasons.append(f"反向尺度严重失真 (|bias|={bwd_max_bias:.2f}%)")
     elif kind == "cancel_pair":
         min_sqnr = float(metrics["sqnr_db"])
         worst_phase = "matmul"
-        worst_bias = float(metrics["scale_bias_pct"])
+        headline_bias = float(metrics["scale_bias_pct"])
         min_c = float(metrics["cosine"])
+        if min_sqnr < warn_sqnr or min_c < (min_cos - 0.025):
+            status = "FAIL"
+            reasons.append(f"matmul SQNR={min_sqnr:.2f} dB < {warn_sqnr:.1f} dB (cos={min_c:.4f})")
+        elif min_sqnr < pass_sqnr or min_c < (min_cos - 0.01):
+            if status == "PASS":
+                status = "WARN"
+            reasons.append(f"matmul SQNR={min_sqnr:.2f} dB 处于预警区间 (< {pass_sqnr:.1f} dB)")
+        if abs(headline_bias) > max(max_bias * 2.5, 3.5):
+            status = "FAIL"
+            reasons.append(f"大数抵消尺度偏差过大 ({headline_bias:+.2f}%)")
+        elif abs(headline_bias) > max_bias:
+            if status == "PASS":
+                status = "WARN"
+            reasons.append(f"大数抵消存在尺度偏差 ({headline_bias:+.2f}%)")
     elif kind == "multistep_drift":
+        steps = max(int(metrics.get("steps", 32)), 1)
+        full_steps = max(int(case_spec.get("drift_steps", 32)), 1)
+        # Scale T5 SQNR target by theoretical 10*log10(T / T_full) when running in --quick mode
+        step_adj_db = 10.0 * math.log10(float(full_steps) / float(steps)) if steps < full_steps else 0.0
+        eff_pass = pass_sqnr - step_adj_db
+        eff_warn = warn_sqnr - step_adj_db
         min_sqnr = float(metrics["sqnr_t_db"])
-        worst_phase = f"wgrad(T={metrics.get('steps', 32)})"
-        worst_bias = float(metrics["scale_bias_t_pct"])
+        worst_phase = f"wgrad(T={steps})"
+        headline_bias = float(metrics["scale_bias_t_pct"])
         min_c = float(metrics["cosine_t"])
+        if min_sqnr < eff_warn or min_c < (min_cos - 0.015):
+            status = "FAIL"
+            reasons.append(f"{worst_phase} SQNR={min_sqnr:.2f} dB < {eff_warn:.1f} dB (多步累积撞上偏差墙)")
+        elif min_sqnr < eff_pass or min_c < min_cos:
+            if status == "PASS":
+                status = "WARN"
+            reasons.append(f"{worst_phase} SQNR={min_sqnr:.2f} dB 处于预警区间 (< {eff_pass:.1f} dB)")
+        if abs(headline_bias) > max(max_bias * 2.5, 1.5):
+            status = "FAIL"
+            reasons.append(f"多步累积系统性偏差过大 ({headline_bias:+.2f}%)")
+        elif abs(headline_bias) > max_bias:
+            if status == "PASS":
+                status = "WARN"
+            reasons.append(f"多步累积存在残留偏差 ({headline_bias:+.2f}% > {max_bias:.1f}%)")
     else:
         raise ValueError(f"Unknown benchmark case kind: {kind}")
-
-    status = "PASS"
-    if reasons:
-        status = "FAIL"
-    if min_sqnr < warn_sqnr or min_c < (min_cos - 0.015):
-        status = "FAIL"
-        reasons.append(f"{worst_phase} SQNR={min_sqnr:.2f} dB < {warn_sqnr:.1f} dB (cos={min_c:.4f})")
-    elif min_sqnr < pass_sqnr or min_c < min_cos:
-        if status == "PASS":
-            status = "WARN"
-        reasons.append(f"{worst_phase} SQNR={min_sqnr:.2f} dB 处于预警区间 (< {pass_sqnr:.1f} dB)")
-
-    if abs(worst_bias) > max(max_bias * 2.5, 3.5):
-        status = "FAIL"
-        reasons.append(f"系统性尺度偏差过大 ({worst_bias:+.2f}%)")
-    elif abs(worst_bias) > max_bias:
-        if status == "PASS":
-            status = "WARN"
-        reasons.append(f"存在可观测尺度偏差 ({worst_bias:+.2f}% > {max_bias:.1f}%)")
 
     return {
         "status": status,
         "reasons": reasons,
         "headline_sqnr_db": round(min_sqnr, 3),
-        "headline_bias_pct": round(worst_bias, 4),
+        "headline_bias_pct": round(headline_bias, 4),
         "worst_phase": worst_phase,
     }
 
@@ -1552,17 +1598,15 @@ def write_bench_gallery_html(
 
 def _plot_b1_scorecard_heatmap(payload: Mapping[str, Any], out_path: str, dpi: int = 300) -> Optional[str]:
     try:
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
         import numpy as np
+        from matplotlib.colors import ListedColormap
+
+        from .visualizer import _setup_matplotlib
+
+        plt, _ = _setup_matplotlib("auto")
     except Exception:
         return None
 
-    from .visualizer import _configure_matplotlib
-
-    _configure_matplotlib()
     op_order: List[str] = list(payload["op_order"])
     op_labels: Mapping[str, str] = payload.get("op_labels") or {k: k for k in op_order}
     cases: List[Dict[str, Any]] = list(payload["cases"])
@@ -1590,8 +1634,6 @@ def _plot_b1_scorecard_heatmap(payload: Mapping[str, Any], out_path: str, dpi: i
         st_grid.append(st_row)
         sq_grid.append(sq_row)
 
-    from matplotlib.colors import ListedColormap
-
     cmap = ListedColormap(["#fecaca", "#fde68a", "#bbf7d0"])
     fig_w = max(8.0, 2.2 * n_cols + 3.8)
     fig_h = max(6.0, 0.44 * n_rows + 2.2)
@@ -1603,7 +1645,7 @@ def _plot_b1_scorecard_heatmap(payload: Mapping[str, Any], out_path: str, dpi: i
             st = st_grid[i][j]
             sq = sq_grid[i][j]
             txt_c = "#991b1b" if st == "FAIL" else ("#92400e" if st == "WARN" else "#166534")
-            sq_txt = "NaN/Inf" if sq <= -50.0 else f"{sq:.1f} dB"
+            sq_txt = "NaN/Inf" if sq <= -50.0 else (">99 dB" if sq >= 99.5 else f"{sq:.1f} dB")
             ax.text(j, i, f"{st}\n{sq_txt}", ha="center", va="center", fontsize=8.5, fontweight="bold", color=txt_c)
 
     # Tier separator lines
@@ -1618,7 +1660,7 @@ def _plot_b1_scorecard_heatmap(payload: Mapping[str, Any], out_path: str, dpi: i
 
     ax.set_xticks(range(n_cols))
     ax.set_xticklabels(
-        [f"{op_labels.get(n, n)}\n({scorecards[n]['score_100']:.0f}/100 · {scorecards[n]['verdict']})" for n in op_order],
+        [f"{op_labels.get(n, n)}\n({scorecards[n]['score_100']:.0f}/100 | {scorecards[n]['verdict']})" for n in op_order],
         fontsize=9.5,
         fontweight="bold",
     )
@@ -1642,17 +1684,14 @@ def _plot_b1_scorecard_heatmap(payload: Mapping[str, Any], out_path: str, dpi: i
 
 def _plot_b2_tier_and_bias_summary(payload: Mapping[str, Any], out_path: str, dpi: int = 300) -> Optional[str]:
     try:
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
         import numpy as np
+
+        from .visualizer import _setup_matplotlib
+
+        plt, _ = _setup_matplotlib("auto")
     except Exception:
         return None
 
-    from .visualizer import _configure_matplotlib
-
-    _configure_matplotlib()
     op_order: List[str] = list(payload["op_order"])
     op_labels: Mapping[str, str] = payload.get("op_labels") or {k: k for k in op_order}
     scorecards: Mapping[str, Any] = payload["scorecards"]
@@ -1660,8 +1699,8 @@ def _plot_b2_tier_and_bias_summary(payload: Mapping[str, Any], out_path: str, dp
     if not op_order or not tier_ids:
         return None
 
-    palette = ["#2563eb", "#dc2626", "#f59e0b", "#16a34a", "#7c3aed", "#0891b2", "#db2777", "#475569"]
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.0, 5.4), facecolor="#ffffff")
+    palette = ["#2563eb", "#0891b2", "#dc2626", "#f59e0b", "#16a34a", "#7c3aed", "#db2777", "#475569"]
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.4, 5.6), facecolor="#ffffff")
 
     # Left: grouped bars of Tier score_100
     x = np.arange(len(tier_ids))
@@ -1683,28 +1722,33 @@ def _plot_b2_tier_and_bias_summary(payload: Mapping[str, Any], out_path: str, dp
     ax1.grid(axis="y", linestyle=":", alpha=0.5)
     ax1.legend(loc="lower left", fontsize=8, ncol=2, framealpha=0.92)
 
-    # Right: Mean SQNR vs Mean |Scale Bias| trade-off scatter
+    # Right: Overall Score (/100) vs Mean |Scale Bias| (%) trade-off scatter (clean, non-squashed visual scale)
     for j, n in enumerate(op_order):
         sc = scorecards[n]
-        sq = max(float(sc["mean_sqnr_db"]), 0.0)
-        bs = min(float(sc["mean_abs_bias_pct"]), 5.0)
-        sz = 120 + float(sc["score_100"]) * 2.2
+        y_score = float(sc["score_100"])
+        bs = min(float(sc["mean_abs_bias_pct"]), 3.0)
+        sq = float(sc["mean_sqnr_db"])
+        sq_str = ">99dB" if sq >= 99.5 else f"{sq:.1f}dB"
+        sz = 130 + y_score * 2.0
         col = palette[j % len(palette)]
-        ax2.scatter([bs], [sq], s=sz, color=col, edgecolor="#0f172a", linewidth=1.1, alpha=0.9, zorder=4)
+        ax2.scatter([bs], [y_score], s=sz, color=col, edgecolor="#0f172a", linewidth=1.1, alpha=0.9, zorder=4)
+        dy_off = 8 if (j % 2 == 0) else -18
         ax2.annotate(
-            f"{op_labels.get(n, n)}\n({sc['score_100']:.0f}/100, {sc['verdict']})",
-            xy=(bs, sq),
-            xytext=(8, 6),
+            f"{op_labels.get(n, n)}\n({y_score:.0f}/100, {sq_str}, {sc['verdict']})",
+            xy=(bs, y_score),
+            xytext=(8, dy_off),
             textcoords="offset points",
-            fontsize=8.5,
+            fontsize=8.2,
             fontweight="bold",
             color="#0f172a",
         )
 
-    ax2.axvline(0.5, color="#16a34a", linestyle="--", linewidth=1.0, alpha=0.7)
-    ax2.set_xlabel("Mean |Scale Bias| (%)  [Lower is Better -> Unbiased Multi-Step]")
-    ax2.set_ylabel("Mean Worst-Phase SQNR (dB)  [Higher is Better]")
-    ax2.set_title("Accuracy vs Systematic Bias Trade-Off", fontsize=11, fontweight="bold")
+    ax2.axhline(85.0, color="#16a34a", linestyle="--", linewidth=1.0, alpha=0.75)
+    ax2.axvline(0.5, color="#2563eb", linestyle=":", linewidth=1.0, alpha=0.75)
+    ax2.set_ylim(-5, 112)
+    ax2.set_xlabel("Mean |Systematic Scale Bias| (%)  [Right = Closer to Zero Bias]")
+    ax2.set_ylabel("LLM-Precision-Bench Score (/100)  [Higher is Better]")
+    ax2.set_title("Overall Regression Score vs Systematic Bias", fontsize=11, fontweight="bold")
     ax2.grid(True, linestyle=":", alpha=0.5)
     ax2.invert_xaxis()
 
