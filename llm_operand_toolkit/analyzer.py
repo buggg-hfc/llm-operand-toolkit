@@ -763,11 +763,146 @@ def _process_shard(
     return local_per_layer, dict(local_votes)
 
 
+def compute_module_coupling_from_profiles(
+    per_layer_profiles: Dict[str, Dict[str, Any]],
+    entry_snapshot: Optional[str] = None,
+    device: str = "cpu",
+) -> Dict[str, Dict[str, float]]:
+    """Measure cross-operand subspace alignment gains ``(gamma_fwd, gamma_dgrad)`` per module from source dumps.
+
+    Returns both per-layer keys ``prec|step_XXXX|layer_XX|module`` and layer-averaged ``prec|step_XXXX|layer_all|module``.
+    """
+    from .adapters import load_dsv41_reader
+    from .matmul_sim import compute_spectral_gain
+    from .validator import _align_weight_to_in_out, _load_real_tensor_for_profile
+
+    device = normalize_device(device)
+    groups: Dict[Tuple[str, int, int, int, str], Dict[str, List[Tuple[str, Dict[str, Any]]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for k, prof in sorted(per_layer_profiles.items()):
+        ident = prof.get("identity") or {}
+        op = str(ident.get("operand", ""))
+        if op in ("activation", "weights", "activation_grad"):
+            sig = (
+                str(ident.get("precision", "")),
+                int(ident.get("step", 0)),
+                int(ident.get("layer", 0)),
+                int(ident.get("rank", 0)),
+                str(ident.get("module", "")),
+            )
+            groups[sig][op].append((k, prof))
+
+    # Keep only complete (X, W, dY) module groups (at most 1 rank per layer/module to stay fast)
+    complete: List[Tuple[Tuple[str, int, int, int, str], Dict[str, Any], Dict[str, Any], Dict[str, Any]]] = []
+    seen_layer_mod: set[Tuple[str, int, int, str]] = set()
+
+    def _pick(cands: List[Tuple[str, Dict[str, Any]]], pref: Tuple[str, ...]) -> Optional[Dict[str, Any]]:
+        for r in pref:
+            for _, p in cands:
+                if str((p.get("identity") or {}).get("consumer_role", "")) == r:
+                    return p
+        return cands[0][1] if cands else None
+
+    for sig, buckets in sorted(groups.items()):
+        lm_key = (sig[0], sig[1], sig[2], sig[4])
+        if lm_key in seen_layer_mod:
+            continue
+        px = _pick(buckets["activation"], ("forward", "wgrad"))
+        pw = _pick(buckets["weights"], ("forward", "dgrad"))
+        pdy = _pick(buckets["activation_grad"], ("dgrad_and_wgrad", "dgrad", "wgrad"))
+        if px and pw and pdy:
+            seen_layer_mod.add(lm_key)
+            complete.append((sig, px, pw, pdy))
+
+    if not complete:
+        return {}
+
+    needs_dsv41 = any(
+        (px.get("identity") or {}).get("source_format", "dsv41") == "dsv41"
+        and not str((px.get("identity") or {}).get("source_file", "")).endswith(".npy")
+        and Path(str((px.get("identity") or {}).get("source_file", ""))).name != "index.json"
+        for _, px, _, _ in complete
+    )
+    read_operands = restore = None
+    if needs_dsv41:
+        snap = entry_snapshot
+        if not snap:
+            for _, px, _, _ in complete:
+                src = str((px.get("identity") or {}).get("source_file", ""))
+                for parent in Path(src).parents:
+                    cand = parent / "entry_snapshot"
+                    if cand.is_dir():
+                        snap = str(cand)
+                        break
+                if snap:
+                    break
+        if snap and os.path.isdir(snap):
+            read_operands, restore = load_dsv41_reader(snap)
+        else:
+            return {}
+
+    kimi_cache: Dict[str, Dict[Tuple[int, str, str, str], Tuple[torch.Tensor, Optional[List[int]]]]] = {}
+    coupling: Dict[str, Dict[str, float]] = {}
+    agg_lists: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
+
+    for sig, px, pw, pdy in complete:
+        try:
+            X_r, ends_x = _load_real_tensor_for_profile(px, device, read_operands, restore, kimi_cache)
+            W_raw, _ = _load_real_tensor_for_profile(pw, device, read_operands, restore, kimi_cache)
+            dY_r, ends_dy = _load_real_tensor_for_profile(pdy, device, read_operands, restore, kimi_cache)
+            if X_r.ndim != 2 or dY_r.ndim != 2 or X_r.shape[0] != dY_r.shape[0]:
+                continue
+            W_r = _align_weight_to_in_out(W_raw, int(X_r.shape[1]), int(dY_r.shape[1]))
+            if W_r is None:
+                continue
+            ge = ends_x if ends_x is not None else ends_dy
+            sg = compute_spectral_gain(X_r, W_r, dY_r, group_ends=ge, weight_layout="in_out")
+            per_k = f"{sig[0]}|step_{sig[1]:04d}|layer_{sig[2]:02d}|{sig[4]}"
+            agg_k = f"{sig[0]}|step_{sig[1]:04d}|layer_all|{sig[4]}"
+            coupling[per_k] = {"gamma_fwd": sg["fwd"], "gamma_dgrad": sg["dgrad"]}
+            agg_lists[agg_k].append((sg["fwd"], sg["dgrad"]))
+            del X_r, W_raw, W_r, dY_r
+        except Exception:
+            continue
+
+    if device.startswith("cuda"):
+        torch.cuda.empty_cache()
+
+    for agg_k, vals in agg_lists.items():
+        coupling[agg_k] = {
+            "gamma_fwd": round(sum(v[0] for v in vals) / len(vals), 4),
+            "gamma_dgrad": round(sum(v[1] for v in vals) / len(vals), 4),
+        }
+    return coupling
+
+
+def backfill_module_coupling(
+    profiles_path: str,
+    entry_snapshot: Optional[str] = None,
+    device: str = "cpu",
+) -> Dict[str, Dict[str, float]]:
+    """Measure and write ``module_coupling`` (``gamma_fwd``, ``gamma_dgrad``) into an existing ``profiles.json`` in place."""
+    with open(profiles_path, "r", encoding="utf-8") as f:
+        db = json.load(f)
+    per_layer = db.get("per_layer_profiles") or {}
+    coupling = compute_module_coupling_from_profiles(per_layer, entry_snapshot=entry_snapshot, device=device)
+    db["module_coupling"] = coupling
+    with open(profiles_path, "w", encoding="utf-8") as f:
+        json.dump(db, f, indent=2)
+    return coupling
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     ap = argparse.ArgumentParser(
-        description="Unified LLM BF16/MXFP8 operand analyzer (DeepSeek V4.1, Qwen ctlab manifest.json, generic dirs)."
+        description="Unified LLM BF16/MXFP8 operand analyzer (DeepSeek V4.1, Qwen ctlab manifest.json, Kimi-K3 GMM, generic dirs)."
     )
-    ap.add_argument("--root", required=True, help="Dump directory or manifest.json path")
+    ap.add_argument("--root", default=None, help="Dump directory or manifest.json path")
+    ap.add_argument(
+        "--backfill-coupling",
+        default=None,
+        help="Fast path: measure & write cross-operand module_coupling (gamma_fwd/gamma_dgrad) into an existing profiles.json",
+    )
     ap.add_argument(
         "--format",
         default="auto",
@@ -798,6 +933,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--layers", nargs="*", default=None, help="Optional layer subset, e.g. layer_00 layer_01")
     ap.add_argument("--no-extra-linear", action="store_true", help="[ctlab] Only analyze A/W/dY (skip Y/dA/dW/bias)")
     ap.add_argument("--no-attention", action="store_true", help="[ctlab] Skip 4D self_attn tensors")
+    ap.add_argument("--no-module-coupling", action="store_true", help="Skip measuring cross-operand gamma_fwd/gamma_dgrad")
     ap.add_argument(
         "--scale-rule",
         default="auto",
@@ -807,6 +943,18 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--device", default="cpu", help="cpu, cuda, or cuda:<idx>")
     ap.add_argument("--num-gpus", type=int, default=1, help="Number of CUDA GPUs for parallel sharding")
     args = ap.parse_args(argv)
+
+    if args.backfill_coupling:
+        t0 = time.time()
+        cpl = backfill_module_coupling(args.backfill_coupling, entry_snapshot=args.entry_snapshot, device=args.device)
+        print(f"[analyze] Backfilled {len(cpl)} module_coupling entries into {args.backfill_coupling} in {time.time() - t0:.1f}s")
+        for ck, cv in sorted(cpl.items()):
+            if "|layer_all|" in ck:
+                print(f"  {ck:60s} γ_fwd={cv['gamma_fwd']:.2f}x  γ_dgrad={cv['gamma_dgrad']:.2f}x")
+        return
+
+    if not args.root:
+        ap.error("--root is required unless --backfill-coupling is specified.")
 
     os.makedirs(args.out_dir, exist_ok=True)
     adapter_cfg = {
@@ -886,12 +1034,18 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     agg_profiles = {k: aggregate_profiles(v) for k, v in agg_buckets.items()}
     layer_rank_all_profiles = {k: aggregate_profiles(v) for k, v in layer_rank_buckets.items()}
+    module_coupling = (
+        {}
+        if args.no_module_coupling
+        else compute_module_coupling_from_profiles(per_layer_profiles, entry_snapshot=args.entry_snapshot, device=device_str)
+    )
     payload = {
         "schema": "llm_operand_profiles_v3",
         "model_name": model_name,
         "source_format": adapter.format_name,
         "detected_scale_rule": sim_scale_rule,
         "detected_scale_rule_votes": dict(detected_votes),
+        "module_coupling": module_coupling,
         "aggregated_profiles": agg_profiles,
         "layer_rank_all_profiles": layer_rank_all_profiles,
         "per_layer_profiles": per_layer_profiles,
@@ -905,7 +1059,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     print(
         f"[analyze] Done in {time.time() - t0:.1f}s! Wrote:\n"
         f"  - {prof_path} ({len(per_layer_profiles)} per-layer, "
-        f"{len(layer_rank_all_profiles)} layer_XX|rank_all, {len(agg_profiles)} layer_all)\n"
+        f"{len(layer_rank_all_profiles)} layer_XX|rank_all, {len(agg_profiles)} layer_all, {len(module_coupling)} coupling)\n"
         f"  - {rep_path}"
     )
 

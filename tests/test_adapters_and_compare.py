@@ -739,7 +739,9 @@ def test_v3_presets_triplets_and_outlier_patterns() -> None:
         list_triplet_presets,
     )
 
-    assert lot.__version__ == "3.2.0"
+    assert lot.__version__ == "3.3.0"
+    assert "backfill_module_coupling" in lot.__all__
+    assert "compute_module_coupling_from_profiles" in lot.__all__
     assert set(OUTLIER_PATTERNS) == {"col", "row", "dual", "isolated", "uniform"}
     assert len(TRIPLET_PRESETS) == len(list_triplet_presets()) == 8
 

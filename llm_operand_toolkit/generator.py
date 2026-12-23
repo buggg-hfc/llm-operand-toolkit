@@ -546,6 +546,37 @@ class OperandGenerator:
         self.agg: Dict[str, Dict[str, Any]] = self.db.get("aggregated_profiles", {})
         self.layer_rank_all: Dict[str, Dict[str, Any]] = self.db.get("layer_rank_all_profiles", {})
         self.per_layer: Dict[str, Dict[str, Any]] = self.db.get("per_layer_profiles", {})
+        self.module_coupling: Dict[str, Dict[str, float]] = self.db.get("module_coupling", {})
+
+    def lookup_module_coupling(
+        self,
+        profile_key: Optional[str] = None,
+        module: Optional[str] = None,
+    ) -> Optional[Dict[str, float]]:
+        """Look up recorded ``{'gamma_fwd': ..., 'gamma_dgrad': ...}`` for a profile key or module name."""
+        if not self.module_coupling:
+            return None
+        if profile_key:
+            parts = [p for p in str(profile_key).split("|") if not p.startswith("rank_")]
+            if len(parts) >= 4:
+                exact_k = "|".join(parts[:4])
+                if exact_k in self.module_coupling:
+                    return self.module_coupling[exact_k]
+                agg_k = "|".join([parts[0], parts[1], "layer_all", parts[3]])
+                if agg_k in self.module_coupling:
+                    return self.module_coupling[agg_k]
+                mod_name = parts[3]
+                for k, v in sorted(self.module_coupling.items()):
+                    if k.endswith(f"|{mod_name}"):
+                        return v
+        if module:
+            for k, v in sorted(self.module_coupling.items()):
+                if "|layer_all|" in k and k.endswith(f"|{module}"):
+                    return v
+            for k, v in sorted(self.module_coupling.items()):
+                if k.endswith(f"|{module}"):
+                    return v
+        return None
 
     def list_keys(self, include_per_layer: bool = False, include_layer_rank_all: bool = False) -> List[str]:
         keys = sorted(self.agg.keys())
@@ -1310,66 +1341,13 @@ class OperandGenerator:
         grid_info = prof.get("fp8_grid_init") or {}
         do_grid = preserve_fp8_grid if preserve_fp8_grid is not None else bool(grid_info.get("enabled", False))
         if do_grid and mode in ("realistic", "profile") and out.numel() > 0:
-            g_fp8 = grid_info.get("fp8_dtype", fp8_dtype)
-            spec = FP8_SPECS[g_fp8]
-            no_clip = grid_info.get(
-                "no_clip_mantissa",
-                float((prof.get("mxfp8_axis_neg1") or {}).get("clipped_rate", 1.0)) < 1e-5,
+            out = self._apply_fp8_grid_snap(
+                out,
+                prof=prof,
+                dtype=dtype,
+                fp8_dtype=fp8_dtype,
+                gen=gen,
             )
-            absmax = float(out.abs().max().item())
-            if absmax > 0.0:
-                g_scale = 2.0 ** (math.floor(math.log2(absmax)) - spec["max_exp"])
-                q_dt = getattr(torch, g_fp8)
-                q_fp8 = (out / g_scale).clamp(-spec["max_val"], spec["max_val"]).to(q_dt)
-                q_u8 = q_fp8.view(torch.uint8)
-                if no_clip and g_fp8 == "float8_e4m3fn":
-                    bad_m = ((q_u8 & 0x78) != 0) & ((q_u8 & 0x07) == 0x07)
-                    q_u8 = torch.where(bad_m, q_u8 - 1, q_u8)
-                    q_fp8 = q_u8.view(q_dt)
-                out_snap = q_fp8.float() * g_scale
-                m_rms = float(grid_info.get("moved_rms", 0.0))
-                m_ratio = float(grid_info.get("moved_ratio", 0.0))
-                target_sqnr = float(grid_info.get("grid_sqnr_db", 0.0))
-                if m_rms > 0.0 and m_ratio > 0.0:
-                    # Cliff-safe sparse ULP perturbation: matches measured grid_sqnr_db / moved_rms while keeping
-                    # m==0 (1.0*2^e) stepping away from 0 and m==6 (1.75*2^e) stepping toward 0 to avoid ocp_floor clipping.
-                    sig_rms = float(safe_rms(out_snap).item())
-                    if no_clip and 36.0 <= target_sqnr < 120.0 and sig_rms > 0.0:
-                        target_err_pow = (sig_rms ** 2) * (10.0 ** (-target_sqnr / 10.0))
-                    else:
-                        target_err_pow = m_ratio * (m_rms ** 2)
-                    nz = out_snap != 0
-                    safe_abs = torch.where(nz, out_snap.abs(), torch.ones_like(out_snap))
-                    if dtype in ("bfloat16", "float16"):
-                        mant_bits = 7 if dtype == "bfloat16" else 10
-                        step = torch.where(nz, torch.exp2(torch.floor(torch.log2(safe_abs)) - mant_bits), torch.zeros_like(out_snap))
-                        ulp_cap = max(4.0 * m_rms, 2.0 * (2.0 ** (math.floor(math.log2(max(sig_rms, 1e-12))) - mant_bits)))
-                        elig = nz & (step <= ulp_cap)
-                        if not bool(elig.any()):
-                            elig = nz
-                    else:
-                        elig = nz
-                        elig_frac = max(float(elig.float().mean().item()), 1e-12)
-                        p_init = min(max(m_ratio, 0.05), 0.5)
-                        step_val = math.sqrt(target_err_pow / max(p_init * elig_frac, 1e-30))
-                        fp8_quarter = torch.exp2(torch.floor(torch.log2(safe_abs)) - 5)
-                        step = torch.where(elig, torch.full_like(out_snap, step_val).clamp(max=fp8_quarter), torch.zeros_like(out_snap))
-                    elig_pow = float(step[elig].pow(2).sum().item()) / max(out_snap.numel(), 1)
-                    p_flip = min(max(target_err_pow / max(elig_pow, 1e-30), 0.0), 1.0)
-                    mant = q_u8 & int(spec["mant_mask"])
-                    is_norm = (q_u8 & int(spec["exp_mask"])) != 0
-                    max_safe_m = 6 if g_fp8 == "float8_e4m3fn" else 3
-                    val_sgn = torch.sign(out_snap)
-                    rand_sgn = torch.randint(0, 2, out_snap.shape, generator=gen, device=device).float() * 2.0 - 1.0
-                    dir_sgn = torch.where(
-                        is_norm & (mant == 0),
-                        val_sgn,
-                        torch.where(is_norm & (mant == max_safe_m), -val_sgn, rand_sgn),
-                    )
-                    flip_mask = elig & (torch.rand(out_snap.shape, generator=gen, device=device) < p_flip)
-                    out = torch.where(flip_mask, out_snap + dir_sgn * step, out_snap)
-                else:
-                    out = out_snap
 
         rule = scale_rule or prof.get("sim_scale_rule") or self.default_scale_rule
         return self._finalize_bundle(
@@ -1470,6 +1448,80 @@ class OperandGenerator:
         )
 
     @staticmethod
+    def _apply_fp8_grid_snap(
+        out: torch.Tensor,
+        prof: Dict[str, Any],
+        dtype: str,
+        fp8_dtype: str,
+        gen: torch.Generator,
+    ) -> torch.Tensor:
+        """Snap a continuous FP32 tensor onto its measured global FP8 grid with cliff-safe sparse ULP perturbation."""
+        grid_info = prof.get("fp8_grid_init") or {}
+        if out.numel() == 0:
+            return out
+        g_fp8 = grid_info.get("fp8_dtype", fp8_dtype)
+        spec = FP8_SPECS[g_fp8]
+        no_clip = grid_info.get(
+            "no_clip_mantissa",
+            float((prof.get("mxfp8_axis_neg1") or {}).get("clipped_rate", 1.0)) < 1e-5,
+        )
+        absmax = float(out.abs().max().item())
+        if absmax <= 0.0:
+            return out
+        device = out.device
+        g_scale = 2.0 ** (math.floor(math.log2(absmax)) - spec["max_exp"])
+        q_dt = getattr(torch, g_fp8)
+        q_fp8 = (out / g_scale).clamp(-spec["max_val"], spec["max_val"]).to(q_dt)
+        q_u8 = q_fp8.view(torch.uint8)
+        if no_clip and g_fp8 == "float8_e4m3fn":
+            bad_m = ((q_u8 & 0x78) != 0) & ((q_u8 & 0x07) == 0x07)
+            q_u8 = torch.where(bad_m, q_u8 - 1, q_u8)
+            q_fp8 = q_u8.view(q_dt)
+        out_snap = q_fp8.float() * g_scale
+        m_rms = float(grid_info.get("moved_rms", 0.0))
+        m_ratio = float(grid_info.get("moved_ratio", 0.0))
+        target_sqnr = float(grid_info.get("grid_sqnr_db", 0.0))
+        if m_rms > 0.0 and m_ratio > 0.0:
+            # Cliff-safe sparse ULP perturbation: matches measured grid_sqnr_db / moved_rms while keeping
+            # m==0 (1.0*2^e) stepping away from 0 and m==6 (1.75*2^e) stepping toward 0 to avoid ocp_floor clipping.
+            sig_rms = float(safe_rms(out_snap).item())
+            if no_clip and 36.0 <= target_sqnr < 120.0 and sig_rms > 0.0:
+                target_err_pow = (sig_rms ** 2) * (10.0 ** (-target_sqnr / 10.0))
+            else:
+                target_err_pow = m_ratio * (m_rms ** 2)
+            nz = out_snap != 0
+            safe_abs = torch.where(nz, out_snap.abs(), torch.ones_like(out_snap))
+            if dtype in ("bfloat16", "float16"):
+                mant_bits = 7 if dtype == "bfloat16" else 10
+                step = torch.where(nz, torch.exp2(torch.floor(torch.log2(safe_abs)) - mant_bits), torch.zeros_like(out_snap))
+                ulp_cap = max(4.0 * m_rms, 2.0 * (2.0 ** (math.floor(math.log2(max(sig_rms, 1e-12))) - mant_bits)))
+                elig = nz & (step <= ulp_cap)
+                if not bool(elig.any()):
+                    elig = nz
+            else:
+                elig = nz
+                elig_frac = max(float(elig.float().mean().item()), 1e-12)
+                p_init = min(max(m_ratio, 0.05), 0.5)
+                step_val = math.sqrt(target_err_pow / max(p_init * elig_frac, 1e-30))
+                fp8_quarter = torch.exp2(torch.floor(torch.log2(safe_abs)) - 5)
+                step = torch.where(elig, torch.full_like(out_snap, step_val).clamp(max=fp8_quarter), torch.zeros_like(out_snap))
+            elig_pow = float(step[elig].pow(2).sum().item()) / max(out_snap.numel(), 1)
+            p_flip = min(max(target_err_pow / max(elig_pow, 1e-30), 0.0), 1.0)
+            mant = q_u8 & int(spec["mant_mask"])
+            is_norm = (q_u8 & int(spec["exp_mask"])) != 0
+            max_safe_m = 6 if g_fp8 == "float8_e4m3fn" else 3
+            val_sgn = torch.sign(out_snap)
+            rand_sgn = torch.randint(0, 2, out_snap.shape, generator=gen, device=device).float() * 2.0 - 1.0
+            dir_sgn = torch.where(
+                is_norm & (mant == 0),
+                val_sgn,
+                torch.where(is_norm & (mant == max_safe_m), -val_sgn, rand_sgn),
+            )
+            flip_mask = elig & (torch.rand(out_snap.shape, generator=gen, device=device) < p_flip)
+            return torch.where(flip_mask, out_snap + dir_sgn * step, out_snap)
+        return out_snap
+
+    @staticmethod
     def _apply_spectral_coupling(
         X: torch.Tensor,
         W_io: torch.Tensor,
@@ -1477,13 +1529,48 @@ class OperandGenerator:
         rank: int,
         group_ends: Optional[Sequence[int]],
         seed: int,
+        dY: Optional[torch.Tensor] = None,
+        target_gamma_fwd: Optional[float] = None,
+        target_gamma_dgrad: Optional[float] = None,
     ) -> torch.Tensor:
-        """Align ``W_io`` gently with top-``rank`` right singular subspace of ``X`` while preserving ``X`` and ``rms(W)``."""
-        c = min(max(float(strength), 0.0), 0.95)
-        if c <= 0.0:
+        """Align ``W_io`` with ``X`` / ``dY`` singular subspaces while preserving ``X``, ``dY``, and ``rms(W)``.
+
+        Supports two modes:
+          1. **Exact Auto-gamma calibration** (when ``target_gamma_fwd`` or ``target_gamma_dgrad`` is set):
+             constructs orthogonal/aligned low-rank basis matrices in ``col(V_x)`` and/or ``col(V_dy)`` and solves
+             exact scalar Gram-matrix quadratic forms via 32-step bisection to hit ``(gamma_fwd, gamma_dgrad)``.
+          2. **Direct mixing** (when ``strength > 0`` and no explicit gamma targets are given):
+             blends ``sqrt(1 - c^2) * W_0 + c * (V_x @ A)`` with fixed ``c = strength``.
+        """
+        has_target = (target_gamma_fwd is not None) or (target_gamma_dgrad is not None)
+        c_fixed = min(max(float(strength), 0.0), 0.95)
+        if not has_target and c_fixed <= 0.0:
             return W_io
 
-        def _couple_2d(xe: torch.Tensor, we: torch.Tensor, local_seed: int) -> torch.Tensor:
+        def _quad(gram: List[List[float]], coeffs: List[float]) -> float:
+            s = 0.0
+            for i, ai in enumerate(coeffs):
+                for j, aj in enumerate(coeffs):
+                    s += ai * aj * gram[i][j]
+            return max(s, 0.0)
+
+        def _bisect_1d(eval_fn: Any, target: float, hi_max: float = 0.96) -> float:
+            g_lo = eval_fn(0.0)
+            g_hi = eval_fn(hi_max)
+            if (target - g_lo) * (target - g_hi) >= 0.0:
+                return 0.0 if abs(g_lo - target) <= abs(g_hi - target) else hi_max
+            inc = g_hi > g_lo
+            lo, hi = 0.0, hi_max
+            for _ in range(32):
+                mid = 0.5 * (lo + hi)
+                gm = eval_fn(mid)
+                if (gm < target) == inc:
+                    lo = mid
+                else:
+                    hi = mid
+            return 0.5 * (lo + hi)
+
+        def _couple_2d_fixed(xe: torch.Tensor, we: torch.Tensor, local_seed: int) -> torch.Tensor:
             xf = xe.float()
             wf = we.float()
             r = min(max(int(rank), 1), int(xf.shape[0]), int(xf.shape[1]), int(wf.shape[1]))
@@ -1498,14 +1585,202 @@ class OperandGenerator:
             g_loc.manual_seed(local_seed + 31)
             a_out = torch.randn((r, wf.shape[1]), generator=g_loc, device=wf.device, dtype=torch.float32)
             w_align = torch.matmul(v_r, a_out)
-            a_rms = safe_rms(w_align).clamp_min(1e-12)
-            w_align = w_align * (w_rms / a_rms)
-            w_mix = math.sqrt(max(1.0 - c * c, 0.0)) * wf + c * w_align
+            w_align = w_align * (w_rms / safe_rms(w_align).clamp_min(1e-12))
+            w_mix = math.sqrt(max(1.0 - c_fixed * c_fixed, 0.0)) * wf + c_fixed * w_align
             w_mix = w_mix * (w_rms / safe_rms(w_mix).clamp_min(1e-12))
             return w_mix.to(we.dtype)
 
+        def _couple_2d_target(
+            xe: torch.Tensor,
+            we: torch.Tensor,
+            dye: Optional[torch.Tensor],
+            local_seed: int,
+        ) -> torch.Tensor:
+            xf = xe.float()
+            wf = we.float()
+            dyf = dye.float() if dye is not None else None
+            w_rms = safe_rms(wf)
+            w_pow0 = float(wf.pow(2).sum().item())
+            if w_pow0 < 1e-30 or float(w_rms.item()) < 1e-12:
+                return we
+            c_in = max(int(xf.shape[1]), 1)
+            c_out = max(int(wf.shape[1]), 1)
+            x_iso = float(xf.pow(2).sum().item()) / c_in
+            dy_iso = (float(dyf.pow(2).sum().item()) / max(int(dyf.shape[1]), 1)) if dyf is not None else 0.0
+
+            g0_f = math.sqrt(float(torch.matmul(xf, wf).pow(2).sum().item()) / max(w_pow0 * x_iso, 1e-30)) if x_iso > 1e-30 else 1.0
+            g0_d = (
+                math.sqrt(float(torch.matmul(dyf, wf.transpose(0, 1)).pow(2).sum().item()) / max(w_pow0 * dy_iso, 1e-30))
+                if (dyf is not None and dy_iso > 1e-30)
+                else 1.0
+            )
+            t_f = float(target_gamma_fwd) if target_gamma_fwd is not None else None
+            t_d = float(target_gamma_dgrad) if (target_gamma_dgrad is not None and dyf is not None) else None
+            use_f = (t_f is not None) and (x_iso > 1e-30) and (abs(t_f - g0_f) > 0.03)
+            use_d = (t_d is not None) and (dy_iso > 1e-30) and (abs(t_d - g0_d) > 0.03)
+            if not use_f and not use_d:
+                return we
+
+            inc_f = bool(t_f > g0_f) if (use_f and t_f is not None) else True
+            inc_d = bool(t_d > g0_d) if (use_d and t_d is not None) else True
+            devs = [wf.device] if wf.is_cuda else []
+
+            def _solve_attempt(rf: int, rd: int, sv_weighted: bool) -> Tuple[float, torch.Tensor]:
+                v_x = s_x = v_x_eff = None
+                v_dy = s_dy = v_dy_eff = None
+                if use_f:
+                    rf_clamped = min(max(int(rf), 1), int(xf.shape[0]), c_in)
+                    with torch.random.fork_rng(devices=devs):
+                        torch.manual_seed(local_seed)
+                        _, s_x, v_x = torch.svd_lowrank(xf, q=rf_clamped, niter=2)
+                    if sv_weighted and inc_f:
+                        sw = (s_x / s_x[0].clamp_min(1e-12)).clamp_min(0.05)
+                        v_x_eff = v_x * sw.unsqueeze(0)
+                    else:
+                        v_x_eff = v_x
+                if use_d and dyf is not None:
+                    rd_clamped = min(max(int(rd), 1), int(dyf.shape[0]), c_out)
+                    with torch.random.fork_rng(devices=devs):
+                        torch.manual_seed(local_seed + 13)
+                        _, s_dy, v_dy = torch.svd_lowrank(dyf, q=rd_clamped, niter=2)
+                    if sv_weighted and inc_d:
+                        sw = (s_dy / s_dy[0].clamp_min(1e-12)).clamp_min(0.05)
+                        v_dy_eff = v_dy * sw.unsqueeze(0)
+                    else:
+                        v_dy_eff = v_dy
+
+                g_loc = torch.Generator(device=wf.device)
+                g_loc.manual_seed(local_seed + 31)
+
+                def _renorm(mat: torch.Tensor) -> torch.Tensor:
+                    r_val = safe_rms(mat)
+                    return mat * (w_rms / r_val.clamp_min(1e-12)) if float(r_val.item()) > 1e-12 else wf
+
+                basis: List[torch.Tensor] = [wf]
+                w_x_mat = w_y_mat = None
+                if use_f and v_x is not None and v_x_eff is not None:
+                    if inc_f:
+                        a_x = torch.randn((v_x_eff.shape[1], c_out), generator=g_loc, device=wf.device, dtype=torch.float32)
+                        w_x_mat = _renorm(torch.matmul(v_x_eff, a_x))
+                    else:
+                        w_x_mat = _renorm(wf - torch.matmul(v_x, torch.matmul(v_x.transpose(0, 1), wf)))
+                    basis.append(w_x_mat)
+                if use_d and v_dy is not None and v_dy_eff is not None:
+                    if inc_d:
+                        a_y = torch.randn((c_in, v_dy_eff.shape[1]), generator=g_loc, device=wf.device, dtype=torch.float32)
+                        w_y_mat = _renorm(torch.matmul(a_y, v_dy_eff.transpose(0, 1)))
+                    else:
+                        w_y_mat = _renorm(wf - torch.matmul(torch.matmul(wf, v_dy), v_dy.transpose(0, 1)))
+                    basis.append(w_y_mat)
+                if use_f and use_d and v_x is not None and v_x_eff is not None and v_dy is not None and v_dy_eff is not None:
+                    if inc_f and inc_d:
+                        b_xy = torch.randn(
+                            (v_x_eff.shape[1], v_dy_eff.shape[1]), generator=g_loc, device=wf.device, dtype=torch.float32
+                        )
+                        w_xy_mat = _renorm(torch.matmul(torch.matmul(v_x_eff, b_xy), v_dy_eff.transpose(0, 1)))
+                    elif inc_f and not inc_d and w_x_mat is not None:
+                        w_xy_mat = _renorm(w_x_mat - torch.matmul(torch.matmul(w_x_mat, v_dy), v_dy.transpose(0, 1)))
+                    elif (not inc_f) and inc_d and w_y_mat is not None:
+                        w_xy_mat = _renorm(w_y_mat - torch.matmul(v_x, torch.matmul(v_x.transpose(0, 1), w_y_mat)))
+                    else:
+                        base_xy = w_x_mat if w_x_mat is not None else wf
+                        w_xy_mat = _renorm(base_xy - torch.matmul(torch.matmul(base_xy, v_dy), v_dy.transpose(0, 1)))
+                    basis.append(w_xy_mat)
+
+                k_n = len(basis)
+                gw = [[0.0] * k_n for _ in range(k_n)]
+                for i in range(k_n):
+                    for j in range(i, k_n):
+                        val = float((basis[i] * basis[j]).sum().item())
+                        gw[i][j] = gw[j][i] = val
+
+                gf: Optional[List[List[float]]] = None
+                if use_f:
+                    f_list = [torch.matmul(xf, b) for b in basis]
+                    gf = [[0.0] * k_n for _ in range(k_n)]
+                    for i in range(k_n):
+                        for j in range(i, k_n):
+                            val = float((f_list[i] * f_list[j]).sum().item())
+                            gf[i][j] = gf[j][i] = val
+                    del f_list
+
+                gd: Optional[List[List[float]]] = None
+                if use_d and dyf is not None:
+                    d_list = [torch.matmul(dyf, b.transpose(0, 1)) for b in basis]
+                    gd = [[0.0] * k_n for _ in range(k_n)]
+                    for i in range(k_n):
+                        for j in range(i, k_n):
+                            val = float((d_list[i] * d_list[j]).sum().item())
+                            gd[i][j] = gd[j][i] = val
+                    del d_list
+
+                def _coeffs(cx: float, cy: float) -> List[float]:
+                    sx = math.sqrt(max(1.0 - cx * cx, 0.0))
+                    sy = math.sqrt(max(1.0 - cy * cy, 0.0))
+                    if use_f and use_d:
+                        return [sx * sy, cx * sy, cy * sx, cx * cy]
+                    if use_f:
+                        return [sx, cx]
+                    return [sy, cy]
+
+                def _eval_f(cx: float, cy: float) -> float:
+                    assert gf is not None
+                    a = _coeffs(cx, cy)
+                    wp = max(_quad(gw, a), 1e-30)
+                    return math.sqrt(_quad(gf, a) / max(wp * x_iso, 1e-30))
+
+                def _eval_d(cx: float, cy: float) -> float:
+                    assert gd is not None
+                    a = _coeffs(cx, cy)
+                    wp = max(_quad(gw, a), 1e-30)
+                    return math.sqrt(_quad(gd, a) / max(wp * dy_iso, 1e-30))
+
+                cx, cy = 0.0, 0.0
+                if use_f and use_d and t_f is not None and t_d is not None:
+                    for _ in range(5):
+                        cx = _bisect_1d(lambda v: _eval_f(v, cy), t_f)
+                        cy = _bisect_1d(lambda v: _eval_d(cx, v), t_d)
+                elif use_f and t_f is not None:
+                    cx = _bisect_1d(lambda v: _eval_f(v, 0.0), t_f)
+                elif use_d and t_d is not None:
+                    cy = _bisect_1d(lambda v: _eval_d(0.0, v), t_d)
+
+                a_best = _coeffs(cx, cy)
+                err = 0.0
+                if use_f and t_f is not None:
+                    err += abs(_eval_f(cx, cy) - t_f)
+                if use_d and t_d is not None:
+                    err += abs(_eval_d(cx, cy) - t_d)
+
+                w_mix = torch.zeros_like(wf)
+                for ai, bi in zip(a_best, basis):
+                    if ai != 0.0:
+                        w_mix.add_(bi, alpha=ai)
+                w_mix = w_mix * (w_rms / safe_rms(w_mix).clamp_min(1e-12))
+                return err, w_mix
+
+            rf1 = min(max(int(rank), 1), int(xf.shape[0]), c_in)
+            rd1 = min(max(int(rank), 1), int(dyf.shape[0]) if dyf is not None else 1, c_out)
+            best_err, best_w = _solve_attempt(rf1, rd1, sv_weighted=False)
+            if best_err > 0.08:
+                rf2 = min(6, max(rf1 // 4, 2)) if inc_f else min(max(rf1 * 2, 64), max(min(int(xf.shape[0]), c_in) // 2, 2))
+                rd2 = (
+                    min(6, max(rd1 // 4, 2))
+                    if inc_d
+                    else min(max(rd1 * 2, 64), max(min(int(dyf.shape[0]) if dyf is not None else 2, c_out) // 2, 2))
+                )
+                err2, w2 = _solve_attempt(rf2, rd2, sv_weighted=True)
+                if err2 < best_err:
+                    best_w = w2
+            return best_w.to(we.dtype)
+
+        def _couple_2d(xe: torch.Tensor, we: torch.Tensor, dye: Optional[torch.Tensor], local_seed: int) -> torch.Tensor:
+            if has_target:
+                return _couple_2d_target(xe, we, dye, local_seed)
+            return _couple_2d_fixed(xe, we, local_seed)
+
         if W_io.ndim == 2:
-            return _couple_2d(X, W_io, seed + 777)
+            return _couple_2d(X, W_io, dY, seed + 777)
 
         out_w = W_io.clone()
         E = int(W_io.shape[0])
@@ -1518,7 +1793,8 @@ class OperandGenerator:
         start = 0
         for e, end in enumerate(ends):
             if end - start >= 2:
-                out_w[e] = _couple_2d(X[start:end], W_io[e], seed + 777 + e * 17)
+                dy_slice = dY[start:end] if dY is not None else None
+                out_w[e] = _couple_2d(X[start:end], W_io[e], dy_slice, seed + 777 + e * 17)
             start = end
         return out_w
 
@@ -1545,8 +1821,10 @@ class OperandGenerator:
         moe_unaligned: Optional[bool] = None,
         preserve_fp8_grid: Optional[bool] = None,
         align_zero_rows: bool = True,
-        spectral_coupling: float = 0.0,
+        spectral_coupling: float | str = 0.0,
         spectral_rank: int = 32,
+        target_gamma_fwd: Optional[float] = None,
+        target_gamma_dgrad: Optional[float] = None,
         compute_ref: bool = False,
         ref_dtype: str = "fp32",
         pack_mxfp8: bool = False,
@@ -1559,6 +1837,9 @@ class OperandGenerator:
           1. ``preset`` in ``TRIPLET_PRESETS`` (e.g. ``kimi_moe_down_triplet``, ``dpsk_moe_down_triplet``, ``qwen_mlp_down_triplet``)
           2. Profile-driven via ``module`` (auto-resolving ``activation``, ``weights``, ``activation_grad`` from ``profiles.json``)
           3. Fully custom parametric via ``(M, C_in, C_out, num_experts)`` + optional ``x_spec`` / ``w_spec`` / ``dy_spec``
+
+        Set ``spectral_coupling="auto"`` (with ``profiles.json`` containing ``module_coupling``) or pass explicit
+        ``target_gamma_fwd`` / ``target_gamma_dgrad`` to automatically align ``W`` with ``X`` / ``dY`` subspaces.
         """
         device = normalize_device(device)
         if weight_layout not in ("in_out", "out_in"):
@@ -1569,6 +1850,7 @@ class OperandGenerator:
         dy_cfg: Dict[str, Any] = {}
         moe_prof: Optional[Dict[str, Any]] = None
         profile_keys: Optional[Dict[str, str]] = None
+        w_profile_meta: Optional[Dict[str, Any]] = None
         w_profile_is_out_in = False
         label = preset or module or "custom_triplet"
 
@@ -1595,6 +1877,7 @@ class OperandGenerator:
             _, p_x = self.get_profile(profile_keys["X"])
             _, p_w = self.get_profile(profile_keys["W"])
             _, p_dy = self.get_profile(profile_keys["dY"])
+            w_profile_meta = p_w
             sx = p_x["canonical_shape"]
             sw = p_w["canonical_shape"]
             sdy = p_dy["canonical_shape"]
@@ -1645,16 +1928,18 @@ class OperandGenerator:
         if dy_spec:
             dy_cfg.update(dy_spec)
 
-        if (not w_profile_is_out_in) and w_cfg.get("key") and (self.agg or self.per_layer or self.layer_rank_all):
+        if w_cfg.get("key") and (self.agg or self.per_layer or self.layer_rank_all):
             try:
                 _, p_w_chk = self.get_profile(str(w_cfg["key"]))
-                sw_chk = p_w_chk.get("canonical_shape") or []
-                if len(sw_chk) >= 2:
-                    wd0, wd1 = int(sw_chk[-2]), int(sw_chk[-1])
-                    if (wd0 == eff_Cout and wd1 == eff_Cin and wd0 != wd1) or (
-                        str((p_w_chk.get("identity") or {}).get("source_format", "")) == "ctlab_manifest"
-                    ):
-                        w_profile_is_out_in = True
+                w_profile_meta = p_w_chk
+                if not w_profile_is_out_in:
+                    sw_chk = p_w_chk.get("canonical_shape") or []
+                    if len(sw_chk) >= 2:
+                        wd0, wd1 = int(sw_chk[-2]), int(sw_chk[-1])
+                        if (wd0 == eff_Cout and wd1 == eff_Cin and wd0 != wd1) or (
+                            str((p_w_chk.get("identity") or {}).get("source_format", "")) == "ctlab_manifest"
+                        ):
+                            w_profile_is_out_in = True
             except KeyError:
                 pass
 
@@ -1669,9 +1954,12 @@ class OperandGenerator:
         w_cfg.update({"shape": w_gen_shape, "dtype": eff_dtype, "device": device, "seed": seed + 101, "pack_mxfp8": False, "with_moe_groups": False})
         dy_cfg.update({"shape": dy_shape, "dtype": eff_dtype, "device": device, "seed": seed + 202, "pack_mxfp8": False, "with_moe_groups": False})
 
-        X = self.generate_from_spec(x_cfg)["tensor"]
-        W_raw = self.generate_from_spec(w_cfg)["tensor"]
-        dY = self.generate_from_spec(dy_cfg)["tensor"]
+        x_res = self.generate_from_spec(x_cfg)
+        w_res = self.generate_from_spec(w_cfg)
+        dy_res = self.generate_from_spec(dy_cfg)
+        X = x_res["tensor"]
+        W_raw = w_res["tensor"]
+        dY = dy_res["tensor"]
 
         # Shared MoE group_ends & capacity tail zeroing across X and dY
         eff_ends: Optional[List[int]] = None
@@ -1718,12 +2006,67 @@ class OperandGenerator:
                     dY[src] = 0.0
                     dY[dst] = tmp_rows
 
+        # Resolve spectral coupling mode ("auto" -> lookup module_coupling, explicit target_gamma_*, or fixed float strength)
+        eff_t_fwd = float(target_gamma_fwd) if target_gamma_fwd is not None else None
+        eff_t_dg = float(target_gamma_dgrad) if target_gamma_dgrad is not None else None
+        eff_strength = 0.0
+        coupling_mode = "none"
+        if isinstance(spectral_coupling, str):
+            sc_str = spectral_coupling.strip().lower()
+            if sc_str == "auto":
+                lookup_key = (
+                    (x_res.get("key") if isinstance(x_res.get("key"), str) and "|" in str(x_res.get("key")) else None)
+                    or (w_res.get("key") if isinstance(w_res.get("key"), str) and "|" in str(w_res.get("key")) else None)
+                    or (dy_res.get("key") if isinstance(dy_res.get("key"), str) and "|" in str(dy_res.get("key")) else None)
+                )
+                cpl = self.lookup_module_coupling(profile_key=lookup_key, module=module)
+                if cpl is not None:
+                    if eff_t_fwd is None and "gamma_fwd" in cpl:
+                        eff_t_fwd = float(cpl["gamma_fwd"])
+                    if eff_t_dg is None and "gamma_dgrad" in cpl:
+                        eff_t_dg = float(cpl["gamma_dgrad"])
+                    coupling_mode = "auto"
+            elif sc_str not in ("", "none", "off", "0", "0.0"):
+                eff_strength = float(sc_str)
+                coupling_mode = "fixed"
+        else:
+            eff_strength = float(spectral_coupling or 0.0)
+            if eff_strength > 0.0:
+                coupling_mode = "fixed"
+        if (eff_t_fwd is not None or eff_t_dg is not None) and coupling_mode == "none":
+            coupling_mode = "target"
+
         # Align W to canonical [..., C_in, C_out], apply optional subspace spectral coupling, then convert to requested layout
         W_io = W_raw.transpose(-2, -1).contiguous() if w_profile_is_out_in else W_raw.contiguous()
-        if spectral_coupling > 0.0:
+        did_couple = (eff_t_fwd is not None) or (eff_t_dg is not None) or (eff_strength > 0.0)
+        if did_couple:
             W_io = self._apply_spectral_coupling(
-                X=X, W_io=W_io, strength=spectral_coupling, rank=spectral_rank, group_ends=eff_ends, seed=seed
+                X=X,
+                W_io=W_io,
+                strength=eff_strength,
+                rank=spectral_rank,
+                group_ends=eff_ends,
+                seed=seed,
+                dY=dY,
+                target_gamma_fwd=eff_t_fwd,
+                target_gamma_dgrad=eff_t_dg,
             )
+            # Re-snap onto FP8 grid if the profiled weight had fp8_grid_init enabled (keeps both 40-70 dB grid & gamma)
+            eff_preserve_grid = w_cfg.get("preserve_fp8_grid", preserve_fp8_grid)
+            if (
+                w_profile_meta is not None
+                and bool((w_profile_meta.get("fp8_grid_init") or {}).get("enabled", False))
+                and eff_preserve_grid is not False
+            ):
+                g_snap = torch.Generator(device=W_io.device)
+                g_snap.manual_seed(seed + 909)
+                W_io = self._apply_fp8_grid_snap(
+                    W_io.float(),
+                    prof=w_profile_meta,
+                    dtype=eff_dtype,
+                    fp8_dtype=fp8_dtype,
+                    gen=g_snap,
+                ).to(W_io.dtype)
         W = W_io if weight_layout == "in_out" else W_io.transpose(-2, -1).contiguous()
 
         eff_rule = scale_rule or self.default_scale_rule
@@ -1744,6 +2087,12 @@ class OperandGenerator:
             "fwd": (X, W),
             "dgrad": (dY, W),
             "wgrad": (X, dY),
+            "spectral_coupling": {
+                "mode": coupling_mode,
+                "strength": eff_strength,
+                "target_gamma_fwd": eff_t_fwd,
+                "target_gamma_dgrad": eff_t_dg,
+            },
         }
         if profile_keys is not None:
             result["profile_keys"] = profile_keys
@@ -1807,6 +2156,8 @@ class OperandGenerator:
                     ne_val = ne_val if ne_val is not None else shape[3]
                 else:
                     raise ValueError(f"Triplet shape must be (M, C_in, C_out) or (M, C_in, C_out, E), got {shape}")
+            raw_sc = spec.get("spectral_coupling", 0.0)
+            sc_val: float | str = raw_sc if isinstance(raw_sc, str) else float(raw_sc or 0.0)
             return self.generate_matmul_triplet(
                 preset=str(raw_preset) if raw_preset is not None else None,
                 module=spec.get("module"),
@@ -1829,8 +2180,10 @@ class OperandGenerator:
                 moe_unaligned=spec.get("moe_unaligned"),
                 preserve_fp8_grid=spec.get("preserve_fp8_grid"),
                 align_zero_rows=bool(spec.get("align_zero_rows", True)),
-                spectral_coupling=float(spec.get("spectral_coupling", 0.0)),
+                spectral_coupling=sc_val,
                 spectral_rank=int(spec.get("spectral_rank", 32)),
+                target_gamma_fwd=float(spec["target_gamma_fwd"]) if spec.get("target_gamma_fwd") is not None else None,
+                target_gamma_dgrad=float(spec["target_gamma_dgrad"]) if spec.get("target_gamma_dgrad") is not None else None,
                 compute_ref=bool(spec.get("compute_ref", False)),
                 ref_dtype=str(spec.get("ref_dtype", "fp32")),
                 pack_mxfp8=bool(spec.get("pack_mxfp8", False)),
@@ -2124,8 +2477,10 @@ def gen_matmul_data(
     moe_unaligned: Optional[bool] = None,
     preserve_fp8_grid: Optional[bool] = None,
     align_zero_rows: bool = True,
-    spectral_coupling: float = 0.0,
+    spectral_coupling: float | str = 0.0,
     spectral_rank: int = 32,
+    target_gamma_fwd: Optional[float] = None,
+    target_gamma_dgrad: Optional[float] = None,
     compute_ref: bool = False,
     ref_dtype: str = "fp32",
     pack_mxfp8: bool = False,
@@ -2160,6 +2515,8 @@ def gen_matmul_data(
         align_zero_rows=align_zero_rows,
         spectral_coupling=spectral_coupling,
         spectral_rank=spectral_rank,
+        target_gamma_fwd=target_gamma_fwd,
+        target_gamma_dgrad=target_gamma_dgrad,
         compute_ref=compute_ref,
         ref_dtype=ref_dtype,
         pack_mxfp8=pack_mxfp8,
@@ -2297,8 +2654,14 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--num-experts", type=int, default=None, help="[triplet] Expert count E (0=dense, >0=MoE)")
     ap.add_argument("--weight-layout", default="in_out", choices=["in_out", "out_in"], help="[triplet] W shape [C_in,C_out] vs [C_out,C_in]")
     ap.add_argument("--moe-unaligned", action="store_true", help="[triplet] Force adversarial non-32/64 MoE group lengths")
-    ap.add_argument("--spectral-coupling", type=float, default=None, help="[triplet] Low-rank X-W subspace alignment strength (0..0.95)")
+    ap.add_argument(
+        "--spectral-coupling",
+        default=None,
+        help="[triplet] Subspace alignment: 'auto' (from profiles.json module_coupling) or fixed float (0..0.95)",
+    )
     ap.add_argument("--spectral-rank", type=int, default=None, help="[triplet] Subspace rank for --spectral-coupling (default: 32)")
+    ap.add_argument("--target-gamma-fwd", type=float, default=None, help="[triplet] Exact target Fwd spectral gain gamma_fwd")
+    ap.add_argument("--target-gamma-dgrad", type=float, default=None, help="[triplet] Exact target dgrad spectral gain gamma_dgrad")
     ap.add_argument("--compute-ref", action="store_true", help="[triplet] Also compute FP32/FP64 Fwd/dgrad/wgrad golden reference")
 
     # Core shape & precision
@@ -2491,12 +2854,20 @@ def main(argv: Optional[List[str]] = None) -> None:
         spec["spectral_coupling"] = args.spectral_coupling
     if args.spectral_rank is not None:
         spec["spectral_rank"] = args.spectral_rank
+    if args.target_gamma_fwd is not None:
+        spec["target_gamma_fwd"] = args.target_gamma_fwd
+    if args.target_gamma_dgrad is not None:
+        spec["target_gamma_dgrad"] = args.target_gamma_dgrad
     if args.compute_ref:
         spec["compute_ref"] = True
     if args.pack_mxfp8:
         spec["pack_mxfp8"] = True
 
-    needs_profiles = bool(args.key) or (bool(args.module) and not args.preset)
+    needs_profiles = (
+        bool(args.key)
+        or (bool(args.module) and not args.preset)
+        or (str(args.spectral_coupling or "").strip().lower() == "auto")
+    )
     gen = OperandGenerator(args.profiles if needs_profiles else None)
     bundle = gen.generate_from_spec(spec)
 
@@ -2510,6 +2881,12 @@ def main(argv: Optional[List[str]] = None) -> None:
             f"  RMS: X={safe_rms(bundle['X']).item():.4e}, W={safe_rms(bundle['W']).item():.4e}, "
             f"dY={safe_rms(bundle['dY']).item():.4e}"
         )
+        sc_meta = bundle.get("spectral_coupling") or {}
+        if sc_meta.get("mode") not in (None, "none"):
+            print(
+                f"  spectral_coupling: mode={sc_meta['mode']} target_gamma_fwd={sc_meta.get('target_gamma_fwd')} "
+                f"target_gamma_dgrad={sc_meta.get('target_gamma_dgrad')} strength={sc_meta.get('strength')}"
+            )
         if "ref" in bundle:
             r = bundle["ref"]
             print(

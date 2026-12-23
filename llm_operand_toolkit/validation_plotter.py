@@ -714,6 +714,7 @@ def generate_validation_plots(
     use_layer_rank_all: bool = False,
     no_preserve_fp8_grid: bool = False,
     validate_matmul: bool = True,
+    auto_spectral_coupling: bool = False,
     max_heroes: int = 4,
     device: str = "cpu",
     seed: int = 42,
@@ -975,6 +976,7 @@ def generate_validation_plots(
                 },
                 dy_spec={"mode": "profile", "key": _resolve_gen_key(gen, kdy, use_layer_rank_all, use_aggregated)},
                 group_ends=ge_r if is_moe else None,
+                spectral_coupling="auto" if auto_spectral_coupling else 0.0,
             )
             X_s, W_s, dY_s = syn_trip["X"].float(), syn_trip["W"].float(), syn_trip["dY"].float()
 
@@ -1078,6 +1080,11 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--use-layer-rank-all", action="store_true", help="Generate from layer_XX|rank_all profile")
     ap.add_argument("--no-preserve-fp8-grid", action="store_true", help="Disable FP8-grid checkpoint synthesis")
     ap.add_argument("--no-validate-matmul", action="store_true", help="Skip V4 end-to-end 3-MatMul plot")
+    ap.add_argument(
+        "--auto-spectral-coupling",
+        action="store_true",
+        help="Auto-align synthetic W subspace to recorded module_coupling (gamma_fwd/gamma_dgrad) in profiles.json",
+    )
     ap.add_argument("--max-heroes", type=int, default=4, help="Max representative tensors in V1/V2 (default: 4)")
     ap.add_argument("--device", default="cpu", help="cpu, cuda, or cuda:<idx>")
     ap.add_argument("--seed", type=int, default=42)
@@ -1094,6 +1101,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         use_layer_rank_all=args.use_layer_rank_all,
         no_preserve_fp8_grid=args.no_preserve_fp8_grid,
         validate_matmul=not args.no_validate_matmul,
+        auto_spectral_coupling=args.auto_spectral_coupling,
         max_heroes=args.max_heroes,
         device=args.device,
         seed=args.seed,

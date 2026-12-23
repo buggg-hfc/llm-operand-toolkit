@@ -193,6 +193,11 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--use-layer-rank-all", action="store_true", help="Generate from layer_XX|rank_all pooled profile")
     ap.add_argument("--no-preserve-fp8-grid", action="store_true", help="Validate continuous BF16 weight generation")
     ap.add_argument("--no-validate-matmul", action="store_true", help="Skip Level-4 end-to-end 3-MatMul precision alignment")
+    ap.add_argument(
+        "--auto-spectral-coupling",
+        action="store_true",
+        help="Auto-align synthetic W subspace to recorded module_coupling (gamma_fwd/gamma_dgrad) in profiles.json",
+    )
     ap.add_argument("--device", default="cpu", help="cpu, cuda, or cuda:<idx>")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="./output/validation_report.md")
@@ -415,6 +420,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 },
                 dy_spec={"mode": "profile", "key": gk_dy},
                 group_ends=ge_r if is_moe else None,
+                spectral_coupling="auto" if args.auto_spectral_coupling else 0.0,
             )
             X_s, W_s, dY_s = syn_trip["X"].float(), syn_trip["W"].float(), syn_trip["dY"].float()
 

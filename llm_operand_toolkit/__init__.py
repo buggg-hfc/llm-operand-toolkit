@@ -39,10 +39,12 @@ from .universal_stats import METRIC_GLOSSARY, compute_universal_stats
 from .validation_plotter import generate_validation_plots, select_validation_heroes, summarize_validation_fit
 from .visualizer import export_numeric_tables, generate_visualization_suite
 
-__version__ = "3.2.0"
+__version__ = "3.3.0"
 
 _LAZY_EXPORTS = {
     "OperandGenerator": (".generator", "OperandGenerator"),
+    "backfill_module_coupling": (".analyzer", "backfill_module_coupling"),
+    "compute_module_coupling_from_profiles": (".analyzer", "compute_module_coupling_from_profiles"),
     "gen_data": (".generator", "gen_data"),
     "gen_matmul_data": (".generator", "gen_matmul_data"),
     "inject_outliers": (".generator", "inject_outliers"),
@@ -101,6 +103,7 @@ __all__ = [
     "TRIPLET_PRESETS",
     "align_marginal_quantiles",
     "analyze_tensor_spatial_features",
+    "backfill_module_coupling",
     "block_hadamard_transform",
     "build_executive_summary_data",
     "build_interactive_3d_html",
@@ -110,6 +113,7 @@ __all__ = [
     "compare_profile_dbs",
     "compute_cross_slice_persistence",
     "compute_e8m0_codes",
+    "compute_module_coupling_from_profiles",
     "compute_spectral_gain",
     "compute_universal_stats",
     "detect_adapter",

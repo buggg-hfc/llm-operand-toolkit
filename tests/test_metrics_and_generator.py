@@ -471,4 +471,113 @@ def test_v32_hadamard_exactness_and_mxfp8_ablation() -> None:
     assert drift["curves"]["hadamard32_ceil_bwd_sr"][-1]["sqnr_db"] > drift["curves"]["baseline_floor_rne"][-1]["sqnr_db"]
 
 
+def test_v33_auto_spectral_coupling_and_backfill(tmp_path) -> None:
+    torch = pytest.importorskip("torch")
+    from llm_operand_toolkit import (
+        backfill_module_coupling,
+        compute_spectral_gain,
+        gen_matmul_data,
+        save_torch_as_npy,
+    )
+    from llm_operand_toolkit.analyzer import analyze_single_tensor
+
+    # 1. Exact joint target_gamma_fwd + target_gamma_dgrad calibration (dense)
+    pkg0 = gen_matmul_data(preset="dpsk_attn_wqa_triplet", M=128, C_in=256, C_out=128, dtype="float32", seed=21)
+    pkg1 = gen_matmul_data(
+        preset="dpsk_attn_wqa_triplet",
+        M=128,
+        C_in=256,
+        C_out=128,
+        dtype="float32",
+        seed=21,
+        target_gamma_fwd=1.90,
+        target_gamma_dgrad=1.45,
+        spectral_rank=16,
+    )
+    assert torch.equal(pkg0["X"], pkg1["X"])
+    assert torch.equal(pkg0["dY"], pkg1["dY"])
+    rms_w0 = float(pkg0["W"].pow(2).mean().sqrt().item())
+    rms_w1 = float(pkg1["W"].pow(2).mean().sqrt().item())
+    assert abs(rms_w0 - rms_w1) / rms_w0 < 0.02
+    assert pkg1["spectral_coupling"]["mode"] == "target"
+
+    g1 = compute_spectral_gain(pkg1["X"], pkg1["W"], pkg1["dY"])
+    assert abs(g1["fwd"] - 1.90) < 0.12, f"Expected gamma_fwd ~ 1.90, got {g1['fwd']}"
+    assert abs(g1["dgrad"] - 1.45) < 0.12, f"Expected gamma_dgrad ~ 1.45, got {g1['dgrad']}"
+
+    # 2. Exact MoE 3D target_gamma_fwd calibration
+    pkg_moe = gen_matmul_data(
+        preset="kimi_moe_down_triplet",
+        M=128,
+        C_in=96,
+        C_out=96,
+        num_experts=2,
+        dtype="float32",
+        seed=22,
+        target_gamma_fwd=1.60,
+        spectral_rank=16,
+    )
+    g_moe = compute_spectral_gain(pkg_moe["X"], pkg_moe["W"], pkg_moe["dY"], group_ends=pkg_moe["group_ends"])
+    assert abs(g_moe["fwd"] - 1.60) < 0.12, f"Expected MoE gamma_fwd ~ 1.60, got {g_moe['fwd']}"
+
+    # 3. End-to-end backfill_module_coupling -> profiles.json -> spectral_coupling="auto" (with ctlab [C_out, C_in] weight layout)
+    x_npy = tmp_path / "X.npy"
+    w_npy = tmp_path / "W.npy"
+    dy_npy = tmp_path / "dY.npy"
+    w_out_in = pkg1["W"].transpose(0, 1).contiguous()
+    save_torch_as_npy(pkg1["X"], str(x_npy))
+    save_torch_as_npy(w_out_in, str(w_npy))
+    save_torch_as_npy(pkg1["dY"], str(dy_npy))
+
+    id_base = {"source_format": "ctlab_manifest", "precision": "fp32", "step": 0, "layer": 0, "rank": 0, "module": "attn.wq_a"}
+    px = analyze_single_tensor(pkg1["X"], identity={**id_base, "operand": "activation", "consumer_role": "forward", "source_file": str(x_npy)})
+    pw = analyze_single_tensor(w_out_in, identity={**id_base, "operand": "weights", "consumer_role": "forward", "source_file": str(w_npy)})
+    pdy = analyze_single_tensor(pkg1["dY"], identity={**id_base, "operand": "activation_grad", "consumer_role": "dgrad_and_wgrad", "source_file": str(dy_npy)})
+
+    kx = "fp32|step_0000|layer_00|attn.wq_a|activation|forward"
+    kw = "fp32|step_0000|layer_00|attn.wq_a|weights|forward"
+    kdy = "fp32|step_0000|layer_00|attn.wq_a|activation_grad|dgrad_and_wgrad"
+    prof_path = tmp_path / "profiles.json"
+    prof_path.write_text(
+        json.dumps(
+            {
+                "schema": "llm_operand_profiles_v3",
+                "model_name": "UnitTestModel",
+                "detected_scale_rule": "ocp_floor",
+                "aggregated_profiles": {
+                    kx.replace("layer_00", "layer_all"): px,
+                    kw.replace("layer_00", "layer_all"): pw,
+                    kdy.replace("layer_00", "layer_all"): pdy,
+                },
+                "per_layer_profiles": {kx: px, kw: pw, kdy: pdy},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cpl = backfill_module_coupling(str(prof_path), device="cpu")
+    assert "fp32|step_0000|layer_00|attn.wq_a" in cpl
+    assert "fp32|step_0000|layer_all|attn.wq_a" in cpl
+    rec_g_fwd = cpl["fp32|step_0000|layer_00|attn.wq_a"]["gamma_fwd"]
+    rec_g_dg = cpl["fp32|step_0000|layer_00|attn.wq_a"]["gamma_dgrad"]
+    assert abs(rec_g_fwd - g1["fwd"]) < 0.02
+    assert abs(rec_g_dg - g1["dgrad"]) < 0.02
+
+    auto_pkg = gen_matmul_data(
+        profiles=str(prof_path),
+        module="attn.wq_a",
+        M=128,
+        C_in=256,
+        C_out=128,
+        dtype="float32",
+        seed=55,
+        spectral_coupling="auto",
+        spectral_rank=16,
+    )
+    assert auto_pkg["spectral_coupling"]["mode"] == "auto"
+    g_auto = compute_spectral_gain(auto_pkg["X"], auto_pkg["W"], auto_pkg["dY"])
+    assert abs(g_auto["fwd"] - rec_g_fwd) < 0.15, f"Auto gamma_fwd {g_auto['fwd']} vs {rec_g_fwd}"
+    assert abs(g_auto["dgrad"] - rec_g_dg) < 0.15, f"Auto gamma_dgrad {g_auto['dgrad']} vs {rec_g_dg}"
+
+
 
