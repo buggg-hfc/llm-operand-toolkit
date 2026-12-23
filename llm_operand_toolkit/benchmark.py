@@ -955,7 +955,7 @@ class _BenchOpRunner:
     def run_single_matmul(self, A: Any, B: Any, seed: int) -> Any:
         import torch
 
-        from .matmul_sim import block_hadamard_transform
+        from .matmul_sim import block_hadamard_transform, make_hadamard_matrix
         from .metrics import pack_ascend_mxfp8
 
         if self.kind == "builtin":
@@ -969,8 +969,9 @@ class _BenchOpRunner:
             a_f, b_f = A.float(), B.float()
             hbs = cfg.get("hadamard_block_size")
             if hbs:
-                a_f = block_hadamard_transform(a_f, axis=-1, block_size=int(hbs), seed=seed + 101)
-                b_f = block_hadamard_transform(b_f, axis=-2, block_size=int(hbs), seed=seed + 101)
+                q_had = make_hadamard_matrix(int(hbs), device=a_f.device, seed=seed + 101)
+                a_f = block_hadamard_transform(a_f, axis=-1, q_mat=q_had)
+                b_f = block_hadamard_transform(b_f, axis=-2, q_mat=q_had)
             aq = pack_ascend_mxfp8(
                 a_f,
                 axis=-1,
@@ -1028,7 +1029,7 @@ class _BenchOpRunner:
 def _eval_tensor_vs_ref(ref: Any, test: Any) -> Dict[str, Any]:
     import torch
 
-    from .metrics import safe_bias_variance_metrics, safe_cosine, safe_rel_l2, safe_sqnr_db
+    from .metrics import safe_bias_variance_metrics, safe_sqnr_metrics
 
     test_f = test.float()
     ref_f = ref.float()
@@ -1042,12 +1043,13 @@ def _eval_tensor_vs_ref(ref: Any, test: Any) -> Dict[str, Any]:
             "scale_bias_pct": 100.0,
             "bias_energy_pct": 100.0,
         }
+    sqnr_db, rel_l2, cos_sim = safe_sqnr_metrics(ref_f, test_f)
     bv = safe_bias_variance_metrics(ref_f, test_f)
     return {
         "has_nan_inf": False,
-        "sqnr_db": round(safe_sqnr_db(ref_f, test_f), 3),
-        "rel_l2": round(safe_rel_l2(ref_f, test_f), 6),
-        "cosine": round(safe_cosine(ref_f, test_f), 6),
+        "sqnr_db": round(sqnr_db, 3),
+        "rel_l2": round(rel_l2, 6),
+        "cosine": round(cos_sim, 6),
         "scale_bias_pct": bv["scale_bias_pct"],
         "bias_energy_pct": bv["bias_energy_pct"],
     }

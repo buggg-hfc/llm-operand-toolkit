@@ -419,6 +419,17 @@ def simulate_three_matmul(
             group_ends=ge_list,
             accum_dtype=torch.float32,
         )
+    elif mode in ("fp16", "float16"):
+        Y, dX, dW_io = _exec_three_matmul_float(
+            X_fwd_in.to(torch.float16).float(),
+            W_fwd_in.to(torch.float16).float(),
+            dY_dg_in.to(torch.float16).float(),
+            W_dg_in.to(torch.float16).float(),
+            X_wg_in.to(torch.float16).float(),
+            dY_wg_in.to(torch.float16).float(),
+            group_ends=ge_list,
+            accum_dtype=torch.float32,
+        )
     elif mode == "mxfp8":
         # Contraction-axis Ascend MXFP8 quantization for all 6 operands
         X_fwd_q = pack_ascend_mxfp8(
@@ -446,7 +457,7 @@ def simulate_three_matmul(
             X_fwd_q, W_fwd_q, dY_dg_q, W_dg_q, X_wg_q, dY_wg_q, group_ends=ge_list, accum_dtype=torch.float32
         )
     else:
-        raise ValueError(f"Unsupported quant_mode '{quant_mode}'; expected fp32, fp64, bf16, or mxfp8.")
+        raise ValueError(f"Unsupported quant_mode '{quant_mode}'; expected fp32, fp64, bf16, fp16, or mxfp8.")
 
     dW = dW_io if weight_layout == "in_out" else dW_io.transpose(-2, -1).contiguous()
     return {"Y": Y, "dX": dX, "dW": dW}
