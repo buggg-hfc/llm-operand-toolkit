@@ -739,7 +739,7 @@ def test_v3_presets_triplets_and_outlier_patterns() -> None:
         list_triplet_presets,
     )
 
-    assert lot.__version__ == "3.0.0"
+    assert lot.__version__ == "3.1.0"
     assert set(OUTLIER_PATTERNS) == {"col", "row", "dual", "isolated", "uniform"}
     assert len(TRIPLET_PRESETS) == len(list_triplet_presets()) == 8
 
@@ -800,10 +800,15 @@ def test_v3_presets_triplets_and_outlier_patterns() -> None:
 
 def test_validation_plotter_helpers(tmp_path: Path) -> None:
     from llm_operand_toolkit.validation_plotter import (
+        _infer_model_name,
         _write_validation_gallery_html,
         select_validation_heroes,
         summarize_validation_fit,
     )
+
+    assert _infer_model_name({}, ["bf16|step_0030|layer_00|rank_0|attn.wq_a|activation|forward"]) == "DeepSeek-V4.1"
+    assert _infer_model_name({"model_name": "LLM"}, ["bf16|step_0185|layer_01|ffn.experts.down_proj"], "kimi_out/profiles.json") == "Kimi-K3"
+    assert _infer_model_name({"model_name": "Qwen2.5-3B"}, []) == "Qwen2.5-3B"
 
     def _rec(mod: str, op: str, role: str, r1: float, s1: float, g1: float, r2: float, s2: float, g2: float, pat: str):
         return {

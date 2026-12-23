@@ -17,7 +17,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 
 import torch
 
-from .metrics import pack_ascend_mxfp8, safe_rms, safe_sqnr_metrics
+from .metrics import pack_ascend_mxfp8, safe_bias_variance_metrics, safe_rms, safe_sqnr_metrics
 
 
 def classify_2d_outlier_pattern(
@@ -226,6 +226,66 @@ def _exec_three_matmul_float(
 
 
 @torch.no_grad()
+def compute_spectral_gain(
+    X: torch.Tensor,
+    W: torch.Tensor,
+    dY: torch.Tensor,
+    group_ends: Optional[Sequence[int]] = None,
+    weight_layout: str = "in_out",
+) -> Dict[str, float]:
+    """Compute dimensionless subspace alignment gain ``gamma`` for Fwd and dgrad.
+
+    For independent isotropic ``(X, W)``, ``gamma = ||X W||_F / (||X||_F ||W||_F / sqrt(C_in)) ~ 1.0``.
+    Real trained layers where ``W`` aligns with ``X``'s dominant low-rank singular subspace exhibit ``gamma > 1.0``
+    (e.g. ``1.6-2.0`` -> ``+4 to +6 dB`` output signal energy boost over isotropic quantization noise).
+    """
+    W_io = _to_in_out_weight(W, weight_layout).float()
+    Xf = X.float()
+    dYf = dY.float()
+    C_in = max(int(Xf.shape[1]), 1)
+    C_out = max(int(dYf.shape[1]), 1)
+
+    if W_io.ndim == 2:
+        Y = torch.matmul(Xf, W_io)
+        dX = torch.matmul(dYf, W_io.transpose(0, 1))
+        x_n = float(torch.linalg.vector_norm(Xf).item())
+        w_n = float(torch.linalg.vector_norm(W_io).item())
+        dy_n = float(torch.linalg.vector_norm(dYf).item())
+        y_n = float(torch.linalg.vector_norm(Y).item())
+        dx_n = float(torch.linalg.vector_norm(dX).item())
+        g_fwd = y_n / max(x_n * w_n / math.sqrt(C_in), 1e-30)
+        g_dg = dx_n / max(dy_n * w_n / math.sqrt(C_out), 1e-30)
+        return {"fwd": round(g_fwd, 4), "dgrad": round(g_dg, 4)}
+
+    E = int(W_io.shape[0])
+    M = int(Xf.shape[0])
+    if group_ends is None:
+        step = max(M // E, 1)
+        ends = [min(M, (i + 1) * step) for i in range(E - 1)] + [M]
+    else:
+        ends = [max(0, min(M, int(e))) for e in group_ends]
+
+    y_pow = dx_pow = iso_fwd_pow = iso_dg_pow = 0.0
+    start = 0
+    for e, end in enumerate(ends):
+        if end > start:
+            xe = Xf[start:end]
+            dye = dYf[start:end]
+            we = W_io[e]
+            ye = torch.matmul(xe, we)
+            dxe = torch.matmul(dye, we.transpose(0, 1))
+            w_p = float(we.pow(2).sum().item())
+            y_pow += float(ye.pow(2).sum().item())
+            dx_pow += float(dxe.pow(2).sum().item())
+            iso_fwd_pow += float(xe.pow(2).sum().item()) * w_p / C_in
+            iso_dg_pow += float(dye.pow(2).sum().item()) * w_p / C_out
+        start = end
+    g_fwd = math.sqrt(y_pow / max(iso_fwd_pow, 1e-30))
+    g_dg = math.sqrt(dx_pow / max(iso_dg_pow, 1e-30))
+    return {"fwd": round(g_fwd, 4), "dgrad": round(g_dg, 4)}
+
+
+@torch.no_grad()
 def simulate_three_matmul(
     X: torch.Tensor,
     W: torch.Tensor,
@@ -236,6 +296,8 @@ def simulate_three_matmul(
     fp8_dtype: str = "float8_e4m3fn",
     scale_rule: str = "ocp_floor",
     block_size: int = 32,
+    rounding_mode: str = "rne",
+    sr_seed: int = 0,
 ) -> Dict[str, torch.Tensor]:
     """Run Fwd (``Y``), dgrad (``dX``), and wgrad (``dW``) in ``fp32``, ``fp64``, ``bf16``, or simulated ``mxfp8``.
 
@@ -257,17 +319,25 @@ def simulate_three_matmul(
         Y, dX, dW_io = _exec_three_matmul_float(Xb, Wb, dYb, Wb, Xb, dYb, group_ends=ge_list, accum_dtype=torch.float32)
     elif mode == "mxfp8":
         # Contraction-axis Ascend MXFP8 quantization for all 6 operands
-        X_fwd_q = pack_ascend_mxfp8(X, axis=-1, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule)["dequantized"]
-        W_fwd_q = pack_ascend_mxfp8(W_io, axis=-2, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule)["dequantized"]
+        X_fwd_q = pack_ascend_mxfp8(
+            X, axis=-1, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, rounding_mode=rounding_mode, sr_seed=sr_seed + 1
+        )["dequantized"]
+        W_fwd_q = pack_ascend_mxfp8(
+            W_io, axis=-2, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, rounding_mode=rounding_mode, sr_seed=sr_seed + 2
+        )["dequantized"]
 
-        dY_dg_q = pack_ascend_mxfp8(dY, axis=-1, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule)["dequantized"]
-        W_dg_q = pack_ascend_mxfp8(W_io, axis=-1, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule)["dequantized"]
+        dY_dg_q = pack_ascend_mxfp8(
+            dY, axis=-1, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, rounding_mode=rounding_mode, sr_seed=sr_seed + 3
+        )["dequantized"]
+        W_dg_q = pack_ascend_mxfp8(
+            W_io, axis=-1, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, rounding_mode=rounding_mode, sr_seed=sr_seed + 4
+        )["dequantized"]
 
         X_wg_q = pack_ascend_mxfp8(
-            X, axis=-2, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, group_ends=ge_list
+            X, axis=-2, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, group_ends=ge_list, rounding_mode=rounding_mode, sr_seed=sr_seed + 5
         )["dequantized"]
         dY_wg_q = pack_ascend_mxfp8(
-            dY, axis=-2, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, group_ends=ge_list
+            dY, axis=-2, fp8_dtype_name=fp8_dtype, block_size=block_size, scale_rule=scale_rule, group_ends=ge_list, rounding_mode=rounding_mode, sr_seed=sr_seed + 6
         )["dequantized"]
 
         Y, dX, dW_io = _exec_three_matmul_float(
@@ -290,8 +360,10 @@ def eval_three_matmul_precision(
     fp8_dtype: str = "float8_e4m3fn",
     scale_rule: str = "ocp_floor",
     eval_bf16: bool = True,
+    rounding_mode: str = "rne",
+    sr_seed: int = 0,
 ) -> Dict[str, Dict[str, Any]]:
-    """Evaluate end-to-end Fwd, dgrad, and wgrad precision (MXFP8 and optional BF16 vs FP32 reference)."""
+    """Evaluate end-to-end Fwd, dgrad, and wgrad precision (SQNR, Rel-L2, bias/variance, spectral gain)."""
     ref = simulate_three_matmul(
         X, W, dY, group_ends=group_ends, weight_layout=weight_layout, quant_mode="fp32"
     )
@@ -304,22 +376,31 @@ def eval_three_matmul_precision(
         quant_mode="mxfp8",
         fp8_dtype=fp8_dtype,
         scale_rule=scale_rule,
+        rounding_mode=rounding_mode,
+        sr_seed=sr_seed,
     )
     bf = (
         simulate_three_matmul(X, W, dY, group_ends=group_ends, weight_layout=weight_layout, quant_mode="bf16")
         if eval_bf16
         else None
     )
+    spec_gain = compute_spectral_gain(X, W, dY, group_ends=group_ends, weight_layout=weight_layout)
 
     out: Dict[str, Dict[str, Any]] = {}
     for mm_name, out_key in (("fwd", "Y"), ("dgrad", "dX"), ("wgrad", "dW")):
         sq_mx, rl2_mx, cos_mx = safe_sqnr_metrics(ref[out_key], mx[out_key])
+        bv_mx = safe_bias_variance_metrics(ref[out_key], mx[out_key])
         entry: Dict[str, Any] = {
             "mxfp8_sqnr_db": round(sq_mx, 4),
             "mxfp8_rel_l2": round(rl2_mx, 6),
             "mxfp8_cos_err": round(max(0.0, 1.0 - cos_mx), 8),
+            "mxfp8_rel_bias": bv_mx["rel_bias"],
+            "mxfp8_scale_bias_pct": bv_mx["scale_bias_pct"],
+            "mxfp8_bias_energy_pct": bv_mx["bias_energy_pct"],
             "ref_rms": round(float(safe_rms(ref[out_key]).item()), 8),
         }
+        if mm_name in spec_gain:
+            entry["spectral_gain"] = spec_gain[mm_name]
         if bf is not None:
             sq_bf, rl2_bf, cos_bf = safe_sqnr_metrics(ref[out_key], bf[out_key])
             entry["bf16_sqnr_db"] = round(sq_bf, 4)

@@ -28,6 +28,21 @@ from .visualizer import _save_fig, _setup_matplotlib, _txt, short_label
 # ---------------------------------------------------------------------------
 
 
+def _infer_model_name(db: Dict[str, Any], keys: Sequence[str], profiles_path: str = "") -> str:
+    """Infer a clean display model name even for legacy profiles.json files missing top-level ``model_name``."""
+    raw = str(db.get("model_name") or (db.get("meta") or {}).get("model_name") or "").strip()
+    if raw and raw.upper() != "LLM":
+        return raw
+    probe = (" ".join(str(k) for k in list(keys)[:24]) + " " + str(profiles_path)).lower()
+    if "attn.wq_a" in probe or "dsv41" in probe or "deepseek" in probe:
+        return "DeepSeek-V4.1"
+    if "kimi" in probe:
+        return "Kimi-K3"
+    if "qwen" in probe or "self_attn.q_proj" in probe:
+        return "Qwen2.5"
+    return raw or "LLM"
+
+
 def select_validation_heroes(records: Sequence[Dict[str, Any]], max_n: int = 4) -> List[Dict[str, Any]]:
     """Select up to ``max_n`` diverse representative tensors (deduplicated by module+operand) for V1/V2 panels."""
     if not records:
@@ -574,8 +589,8 @@ def _plot_v4_three_matmul_e2e(
 
     panels = [
         ("fwd", _txt(lang, "前向 Fwd (Y = X · W)", "Fwd (Y = X · W)")),
-        ("dgrad", _txt(lang, "反向 dgrad (dX = dY · Wᵀ)", "dgrad (dX = dY · Wᵀ)")),
-        ("wgrad", _txt(lang, "反向 wgrad (dW = Xᵀ · dY)", "wgrad (dW = Xᵀ · dY)")),
+        ("dgrad", _txt(lang, "反向 dgrad (dX = dY · W^T)", "dgrad (dX = dY · W^T)")),
+        ("wgrad", _txt(lang, "反向 wgrad (dW = X^T · dY)", "wgrad (dW = X^T · dY)")),
     ]
     all_vals: List[float] = []
     for ax, (mm_k, ptitle) in zip(axes, panels):
@@ -723,10 +738,10 @@ def generate_validation_plots(
     device = normalize_device(device)
     os.makedirs(out_dir, exist_ok=True)
     gen = OperandGenerator(profiles_path)
-    model_name = str(gen.db.get("model_name", "LLM"))
     keys = [k for k in sorted(gen.per_layer.keys()) if key_filter in k]
     if not keys:
         raise ValueError(f"No per_layer_profiles matched filter '{key_filter}' in {profiles_path}")
+    model_name = _infer_model_name(gen.db, keys, profiles_path)
 
     needs_dsv41 = any(
         gen.per_layer[k].get("identity", {}).get("source_format", "dsv41") == "dsv41"
@@ -997,6 +1012,12 @@ def generate_validation_plots(
                     "d_fwd": round(d_fwd, 3),
                     "d_dgrad": round(d_dg, 3),
                     "d_wgrad": round(d_wg, 3),
+                    "fwd_spectral_gain_r": res_r["fwd"].get("spectral_gain", 1.0),
+                    "fwd_spectral_gain_s": res_s["fwd"].get("spectral_gain", 1.0),
+                    "dgrad_spectral_gain_r": res_r["dgrad"].get("spectral_gain", 1.0),
+                    "dgrad_spectral_gain_s": res_s["dgrad"].get("spectral_gain", 1.0),
+                    "fwd_scale_bias_r_pct": res_r["fwd"].get("mxfp8_scale_bias_pct", 0.0),
+                    "fwd_scale_bias_s_pct": res_s["fwd"].get("mxfp8_scale_bias_pct", 0.0),
                     "status": st_mm,
                 }
             )

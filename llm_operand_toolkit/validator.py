@@ -435,17 +435,19 @@ def main(argv: Optional[List[str]] = None) -> None:
             if st_mm == "PASS":
                 mm_pass += 1
 
+            g_fwd_r = res_r["fwd"].get("spectral_gain", 1.0)
+            g_fwd_s = res_s["fwd"].get("spectral_gain", 1.0)
             label = f"{mod_sig[0]}|s{mod_sig[1]}|L{mod_sig[2]:02d}|{mod_sig[4]}"
             mm_rows.append(
                 f"| `{label}` | `[{M_r},{C_in_r},{C_out_r}]`{' (MoE)' if is_moe else ''} | "
                 f"{d_fwd:.2f} ({res_r['fwd']['mxfp8_sqnr_db']:.1f}/{res_s['fwd']['mxfp8_sqnr_db']:.1f}/{res_g['fwd']['mxfp8_sqnr_db']:.1f}) | "
                 f"{d_dg:.2f} ({res_r['dgrad']['mxfp8_sqnr_db']:.1f}/{res_s['dgrad']['mxfp8_sqnr_db']:.1f}/{res_g['dgrad']['mxfp8_sqnr_db']:.1f}) | "
                 f"{d_wg:.2f} ({res_r['wgrad']['mxfp8_sqnr_db']:.1f}/{res_s['wgrad']['mxfp8_sqnr_db']:.1f}/{res_g['wgrad']['mxfp8_sqnr_db']:.1f}) | "
-                f"**{st_mm}** |"
+                f"{g_fwd_r:.2f}× / {g_fwd_s:.2f}× | **{st_mm}** |"
             )
             print(
                 f"[matmul-L4] {label:42s} "
-                f"Fwd Δ={d_fwd:.2f}dB (R={res_r['fwd']['mxfp8_sqnr_db']:.1f} G={res_s['fwd']['mxfp8_sqnr_db']:.1f} N={res_g['fwd']['mxfp8_sqnr_db']:.1f}) | "
+                f"Fwd Δ={d_fwd:.2f}dB (R={res_r['fwd']['mxfp8_sqnr_db']:.1f} G={res_s['fwd']['mxfp8_sqnr_db']:.1f} N={res_g['fwd']['mxfp8_sqnr_db']:.1f} γ={g_fwd_r:.2f}/{g_fwd_s:.2f}) | "
                 f"dgrad Δ={d_dg:.2f}dB (R={res_r['dgrad']['mxfp8_sqnr_db']:.1f} G={res_s['dgrad']['mxfp8_sqnr_db']:.1f} N={res_g['dgrad']['mxfp8_sqnr_db']:.1f}) | "
                 f"wgrad Δ={d_wg:.2f}dB (R={res_r['wgrad']['mxfp8_sqnr_db']:.1f} G={res_s['wgrad']['mxfp8_sqnr_db']:.1f} N={res_g['wgrad']['mxfp8_sqnr_db']:.1f}) -> {st_mm}"
             )
@@ -458,8 +460,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                 "",
                 f"## Level 4 — End-to-End 3-MatMul MXFP8 Output Precision Alignment ({mm_pass}/{mm_tot} PASS)",
                 "",
-                "| Module | Shape `[M, C_in, C_out]` | Fwd ΔSQNR (R/G/N dB) | dgrad ΔSQNR (R/G/N dB) | wgrad ΔSQNR (R/G/N dB) | Status |",
-                "|---|---|---|---|---|---|",
+                "| Module | Shape `[M, C_in, C_out]` | Fwd ΔSQNR (R/G/N dB) | dgrad ΔSQNR (R/G/N dB) | wgrad ΔSQNR (R/G/N dB) | Fwd γ (R/G) | Status |",
+                "|---|---|---|---|---|---|---|",
                 *mm_rows,
             ]
 

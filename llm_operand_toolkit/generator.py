@@ -183,6 +183,7 @@ def _apply_zero_rows(
     n_zr: int,
     mode: str,
     gen: torch.Generator,
+    protect_row0: bool = False,
 ) -> torch.Tensor:
     """Zero out ``n_zr`` rows along dim=1 of ``X [E, M, C]`` using ``tail``, ``head``, ``bands``, or ``scattered``."""
     E, M, _ = X.shape
@@ -202,11 +203,19 @@ def _apply_zero_rows(
         for b in range(n_bands):
             blen = base_len + (1 if b < rem else 0)
             st = min(b * stride + max(0, (stride - blen) // 2), max(0, M - blen))
+            if protect_row0 and st == 0 and M > blen:
+                st = 1
             X[:, st : st + blen, :] = 0.0
     else:
-        for e in range(E):
-            perm = torch.randperm(M, generator=gen, device=X.device)[:n_zr]
-            X[e, perm, :] = 0.0
+        if protect_row0 and M > 2:
+            n_pick = min(n_zr, M - 2)
+            for e in range(E):
+                perm = 1 + torch.randperm(M - 1, generator=gen, device=X.device)[:n_pick]
+                X[e, perm, :] = 0.0
+        else:
+            for e in range(E):
+                perm = torch.randperm(M, generator=gen, device=X.device)[:n_zr]
+                X[e, perm, :] = 0.0
     return X
 
 
@@ -366,9 +375,6 @@ def _apply_directional_structure(
             raise ValueError(f"Unknown row_scale_mode: {row_scale_mode}")
         X = X * sr
 
-    if row0_mult != 1.0 and M > 1:
-        X[:, 0, :] = X[:, 0, :] * float(row0_mult)
-
     # 3. Isolated random 2D spikes (e.g. Kimi-K3 down_proj 93.9% isolated spikes)
     if isolated_spike_ratio > 0.0:
         base_rms = float(safe_rms(X).item())
@@ -407,6 +413,19 @@ def _apply_directional_structure(
                 out_tmp = moved.movedim(-1, ax).contiguous()
                 X = out_tmp.unsqueeze(0) if orig_ndim == 2 else out_tmp
 
+    # 4.5 Explicit Token-0 first-row burst calibrated against post-crest active median row RMS
+    if row0_mult != 1.0 and M > 1:
+        r_rms = safe_rms(X, dim=-1)
+        for e in range(E):
+            other = r_rms[e, 1:]
+            pos = other[other > 1e-12]
+            med_r = float(pos.median().item()) if pos.numel() > 0 else float(r_rms[e].median().item())
+            cur_r0 = float(r_rms[e, 0].item())
+            if med_r > 1e-12 and cur_r0 > 1e-12:
+                X[e, 0, :] = X[e, 0, :] * ((med_r * float(row0_mult)) / cur_r0)
+            else:
+                X[e, 0, :] = X[e, 0, :] * float(row0_mult)
+
     # 5. Structural & element sparsity masks
     if zero_col_ratio > 0.0:
         n_zc = min(C - 1, max(1, int(round(C * zero_col_ratio)))) if C > 1 else 0
@@ -418,7 +437,13 @@ def _apply_directional_structure(
     if zero_row_ratio > 0.0:
         n_zr = min(M - 1, max(1, int(round(M * zero_row_ratio)))) if M > 1 else 0
         eff_zmode = zero_row_mode or ("tail" if zero_row_contiguous else "scattered")
-        X = _apply_zero_rows(X, n_zr, eff_zmode, gen)
+        X = _apply_zero_rows(
+            X,
+            n_zr,
+            eff_zmode,
+            gen,
+            protect_row0=(row0_mult > 1.5 or row_scale_mode == "first_row_burst"),
+        )
 
     if elem_zero_ratio > 0.0:
         mask = torch.rand(X.shape, generator=gen, device=device) < elem_zero_ratio
@@ -889,17 +914,24 @@ class OperandGenerator:
             isolated_spike_mult=isolated_spike_mult,
             isolated_spike_sign=isolated_spike_sign,
         )
-        out = inject_outliers(
-            out,
-            gen=gen,
-            outlier_mode=outlier_mode,
-            outlier_ratio=outlier_ratio,
-            outlier_count=outlier_count,
-            outlier_mult=outlier_mult,
-            outlier_abs=outlier_abs,
-            outlier_sign=outlier_sign,
-            axis=quant_axis,
-        )
+        if outlier_mode != "none":
+            zr_mask = (out.abs().amax(dim=-1, keepdim=True) == 0) if (zero_row_ratio > 0.0 and out.ndim >= 2) else None
+            zc_mask = (out.abs().amax(dim=-2, keepdim=True) == 0) if (zero_col_ratio > 0.0 and out.ndim >= 2) else None
+            out = inject_outliers(
+                out,
+                gen=gen,
+                outlier_mode=outlier_mode,
+                outlier_ratio=outlier_ratio,
+                outlier_count=outlier_count,
+                outlier_mult=outlier_mult,
+                outlier_abs=outlier_abs,
+                outlier_sign=outlier_sign,
+                axis=quant_axis,
+            )
+            if zr_mask is not None:
+                out = out.masked_fill(zr_mask, 0.0)
+            if zc_mask is not None:
+                out = out.masked_fill(zc_mask, 0.0)
 
         group_ends: Optional[List[int]] = None
         capacity_tail = 0
@@ -1166,7 +1198,7 @@ class OperandGenerator:
                     zmode = sm_zloc
                 else:
                     zmode = "tail" if z_row_contig > 0.7 else "scattered"
-                X = _apply_zero_rows(X, n_zr, zmode, gen)
+                X = _apply_zero_rows(X, n_zr, zmode, gen, protect_row0=(r0_ratio > 2.0))
 
         z_elem_act = float(gm.get("exact_zero_ratio_active", gm.get("exact_zero_ratio", 0.0)))
         if z_elem_act > 0.01:
@@ -1231,6 +1263,8 @@ class OperandGenerator:
 
         eff_axis = quant_axis if quant_axis is not None else -1
         if outlier_mode != "none":
+            zr_mask = (out.abs().amax(dim=-1, keepdim=True) == 0) if ((z_row > 1e-4 or zero_row_ratio > 0.0) and out.ndim >= 2) else None
+            zc_mask = (out.abs().amax(dim=-2, keepdim=True) == 0) if ((z_col > 1e-4 or zero_col_ratio > 0.0) and out.ndim >= 2) else None
             out = inject_outliers(
                 out,
                 gen=gen,
@@ -1242,6 +1276,10 @@ class OperandGenerator:
                 outlier_sign=outlier_sign,
                 axis=eff_axis,
             )
+            if zr_mask is not None:
+                out = out.masked_fill(zr_mask, 0.0)
+            if zc_mask is not None:
+                out = out.masked_fill(zc_mask, 0.0)
 
         use_moe = with_moe_groups if with_moe_groups is not None else (prof.get("moe") is not None and out.ndim == 2)
         group_ends: Optional[List[int]] = None
@@ -1283,14 +1321,53 @@ class OperandGenerator:
                 g_scale = 2.0 ** (math.floor(math.log2(absmax)) - spec["max_exp"])
                 q_dt = getattr(torch, g_fp8)
                 q_fp8 = (out / g_scale).clamp(-spec["max_val"], spec["max_val"]).to(q_dt)
+                q_u8 = q_fp8.view(torch.uint8)
                 if no_clip and g_fp8 == "float8_e4m3fn":
-                    q_u8 = q_fp8.view(torch.uint8)
                     bad_m = ((q_u8 & 0x78) != 0) & ((q_u8 & 0x07) == 0x07)
-                    q_fp8 = torch.where(bad_m, q_u8 - 1, q_u8).view(q_dt)
+                    q_u8 = torch.where(bad_m, q_u8 - 1, q_u8)
+                    q_fp8 = q_u8.view(q_dt)
                 out_snap = q_fp8.float() * g_scale
                 m_rms = float(grid_info.get("moved_rms", 0.0))
-                if m_rms > 0.0 and float(grid_info.get("moved_ratio", 0.0)) > 0.0:
-                    out = out_snap + torch.randn(out_snap.shape, generator=gen, device=device) * (0.60 * m_rms)
+                m_ratio = float(grid_info.get("moved_ratio", 0.0))
+                target_sqnr = float(grid_info.get("grid_sqnr_db", 0.0))
+                if m_rms > 0.0 and m_ratio > 0.0:
+                    # Cliff-safe sparse ULP perturbation: matches measured grid_sqnr_db / moved_rms while keeping
+                    # m==0 (1.0*2^e) stepping away from 0 and m==6 (1.75*2^e) stepping toward 0 to avoid ocp_floor clipping.
+                    sig_rms = float(safe_rms(out_snap).item())
+                    if no_clip and 36.0 <= target_sqnr < 120.0 and sig_rms > 0.0:
+                        target_err_pow = (sig_rms ** 2) * (10.0 ** (-target_sqnr / 10.0))
+                    else:
+                        target_err_pow = m_ratio * (m_rms ** 2)
+                    nz = out_snap != 0
+                    safe_abs = torch.where(nz, out_snap.abs(), torch.ones_like(out_snap))
+                    if dtype in ("bfloat16", "float16"):
+                        mant_bits = 7 if dtype == "bfloat16" else 10
+                        step = torch.where(nz, torch.exp2(torch.floor(torch.log2(safe_abs)) - mant_bits), torch.zeros_like(out_snap))
+                        ulp_cap = max(4.0 * m_rms, 2.0 * (2.0 ** (math.floor(math.log2(max(sig_rms, 1e-12))) - mant_bits)))
+                        elig = nz & (step <= ulp_cap)
+                        if not bool(elig.any()):
+                            elig = nz
+                    else:
+                        elig = nz
+                        elig_frac = max(float(elig.float().mean().item()), 1e-12)
+                        p_init = min(max(m_ratio, 0.05), 0.5)
+                        step_val = math.sqrt(target_err_pow / max(p_init * elig_frac, 1e-30))
+                        fp8_quarter = torch.exp2(torch.floor(torch.log2(safe_abs)) - 5)
+                        step = torch.where(elig, torch.full_like(out_snap, step_val).clamp(max=fp8_quarter), torch.zeros_like(out_snap))
+                    elig_pow = float(step[elig].pow(2).sum().item()) / max(out_snap.numel(), 1)
+                    p_flip = min(max(target_err_pow / max(elig_pow, 1e-30), 0.0), 1.0)
+                    mant = q_u8 & int(spec["mant_mask"])
+                    is_norm = (q_u8 & int(spec["exp_mask"])) != 0
+                    max_safe_m = 6 if g_fp8 == "float8_e4m3fn" else 3
+                    val_sgn = torch.sign(out_snap)
+                    rand_sgn = torch.randint(0, 2, out_snap.shape, generator=gen, device=device).float() * 2.0 - 1.0
+                    dir_sgn = torch.where(
+                        is_norm & (mant == 0),
+                        val_sgn,
+                        torch.where(is_norm & (mant == max_safe_m), -val_sgn, rand_sgn),
+                    )
+                    flip_mask = elig & (torch.rand(out_snap.shape, generator=gen, device=device) < p_flip)
+                    out = torch.where(flip_mask, out_snap + dir_sgn * step, out_snap)
                 else:
                     out = out_snap
 
@@ -1392,6 +1469,59 @@ class OperandGenerator:
             f"(precision={precision}, step={step}, layer={layer}). Available modules: {avail_mods}"
         )
 
+    @staticmethod
+    def _apply_spectral_coupling(
+        X: torch.Tensor,
+        W_io: torch.Tensor,
+        strength: float,
+        rank: int,
+        group_ends: Optional[Sequence[int]],
+        seed: int,
+    ) -> torch.Tensor:
+        """Align ``W_io`` gently with top-``rank`` right singular subspace of ``X`` while preserving ``X`` and ``rms(W)``."""
+        c = min(max(float(strength), 0.0), 0.95)
+        if c <= 0.0:
+            return W_io
+
+        def _couple_2d(xe: torch.Tensor, we: torch.Tensor, local_seed: int) -> torch.Tensor:
+            xf = xe.float()
+            wf = we.float()
+            r = min(max(int(rank), 1), int(xf.shape[0]), int(xf.shape[1]), int(wf.shape[1]))
+            w_rms = safe_rms(wf)
+            if r < 1 or float(safe_rms(xf).item()) < 1e-12 or float(w_rms.item()) < 1e-12:
+                return we
+            devs = [xf.device] if xf.is_cuda else []
+            with torch.random.fork_rng(devices=devs):
+                torch.manual_seed(local_seed)
+                _, _, v_r = torch.svd_lowrank(xf, q=r, niter=2)
+            g_loc = torch.Generator(device=wf.device)
+            g_loc.manual_seed(local_seed + 31)
+            a_out = torch.randn((r, wf.shape[1]), generator=g_loc, device=wf.device, dtype=torch.float32)
+            w_align = torch.matmul(v_r, a_out)
+            a_rms = safe_rms(w_align).clamp_min(1e-12)
+            w_align = w_align * (w_rms / a_rms)
+            w_mix = math.sqrt(max(1.0 - c * c, 0.0)) * wf + c * w_align
+            w_mix = w_mix * (w_rms / safe_rms(w_mix).clamp_min(1e-12))
+            return w_mix.to(we.dtype)
+
+        if W_io.ndim == 2:
+            return _couple_2d(X, W_io, seed + 777)
+
+        out_w = W_io.clone()
+        E = int(W_io.shape[0])
+        M = int(X.shape[0])
+        if group_ends is None:
+            step = max(M // E, 1)
+            ends = [min(M, (i + 1) * step) for i in range(E - 1)] + [M]
+        else:
+            ends = [max(0, min(M, int(e))) for e in group_ends]
+        start = 0
+        for e, end in enumerate(ends):
+            if end - start >= 2:
+                out_w[e] = _couple_2d(X[start:end], W_io[e], seed + 777 + e * 17)
+            start = end
+        return out_w
+
     def generate_matmul_triplet(
         self,
         preset: Optional[str] = None,
@@ -1414,6 +1544,9 @@ class OperandGenerator:
         group_ends: Optional[Sequence[int]] = None,
         moe_unaligned: Optional[bool] = None,
         preserve_fp8_grid: Optional[bool] = None,
+        align_zero_rows: bool = True,
+        spectral_coupling: float = 0.0,
+        spectral_rank: int = 32,
         compute_ref: bool = False,
         ref_dtype: str = "fp32",
         pack_mxfp8: bool = False,
@@ -1540,12 +1673,6 @@ class OperandGenerator:
         W_raw = self.generate_from_spec(w_cfg)["tensor"]
         dY = self.generate_from_spec(dy_cfg)["tensor"]
 
-        # Align W to requested weight_layout ('in_out' -> [..., C_in, C_out], 'out_in' -> [..., C_out, C_in])
-        need_transpose = (w_profile_is_out_in and weight_layout == "in_out") or (
-            (not w_profile_is_out_in) and weight_layout == "out_in"
-        )
-        W = W_raw.transpose(-2, -1).contiguous() if need_transpose else W_raw.contiguous()
-
         # Shared MoE group_ends & capacity tail zeroing across X and dY
         eff_ends: Optional[List[int]] = None
         group_counts: Optional[List[int]] = None
@@ -1573,6 +1700,31 @@ class OperandGenerator:
                 dY[eff_ends[-1] :] = 0.0
             group_counts = [eff_ends[0]] + [max(0, eff_ends[i] - eff_ends[i - 1]) for i in range(1, len(eff_ends))]
             group_list_t = torch.tensor(eff_ends, dtype=torch.int64, device=X.device)
+
+        # Cross-operand zero-row alignment when both X and dY contain structural zero rows (pure row permutation on dY)
+        if align_zero_rows:
+            active_m = eff_ends[-1] if (eff_ends is not None and eff_ends) else eff_M
+            if active_m > 1:
+                zx_mask = X[:active_m].abs().amax(dim=-1) == 0
+                zdy_mask = dY[:active_m].abs().amax(dim=-1) == 0
+                need_zero = torch.nonzero(zx_mask & ~zdy_mask, as_tuple=False).reshape(-1)
+                have_zero = torch.nonzero(~zx_mask & zdy_mask, as_tuple=False).reshape(-1)
+                n_swap = min(int(need_zero.numel()), int(have_zero.numel()))
+                if n_swap > 0:
+                    dY = dY.clone()
+                    src = need_zero[:n_swap]
+                    dst = have_zero[:n_swap]
+                    tmp_rows = dY[src].clone()
+                    dY[src] = 0.0
+                    dY[dst] = tmp_rows
+
+        # Align W to canonical [..., C_in, C_out], apply optional subspace spectral coupling, then convert to requested layout
+        W_io = W_raw.transpose(-2, -1).contiguous() if w_profile_is_out_in else W_raw.contiguous()
+        if spectral_coupling > 0.0:
+            W_io = self._apply_spectral_coupling(
+                X=X, W_io=W_io, strength=spectral_coupling, rank=spectral_rank, group_ends=eff_ends, seed=seed
+            )
+        W = W_io if weight_layout == "in_out" else W_io.transpose(-2, -1).contiguous()
 
         eff_rule = scale_rule or self.default_scale_rule
         result: Dict[str, Any] = {
@@ -1609,7 +1761,6 @@ class OperandGenerator:
             )
 
         if pack_mxfp8:
-            W_io = W if weight_layout == "in_out" else W.transpose(-2, -1).contiguous()
             ge_arg = eff_ends if is_moe else None
             result["mxfp8"] = {
                 "scale_rule": eff_rule,
@@ -1677,6 +1828,9 @@ class OperandGenerator:
                 group_ends=spec.get("group_ends"),
                 moe_unaligned=spec.get("moe_unaligned"),
                 preserve_fp8_grid=spec.get("preserve_fp8_grid"),
+                align_zero_rows=bool(spec.get("align_zero_rows", True)),
+                spectral_coupling=float(spec.get("spectral_coupling", 0.0)),
+                spectral_rank=int(spec.get("spectral_rank", 32)),
                 compute_ref=bool(spec.get("compute_ref", False)),
                 ref_dtype=str(spec.get("ref_dtype", "fp32")),
                 pack_mxfp8=bool(spec.get("pack_mxfp8", False)),
@@ -1969,6 +2123,9 @@ def gen_matmul_data(
     group_ends: Optional[Sequence[int]] = None,
     moe_unaligned: Optional[bool] = None,
     preserve_fp8_grid: Optional[bool] = None,
+    align_zero_rows: bool = True,
+    spectral_coupling: float = 0.0,
+    spectral_rank: int = 32,
     compute_ref: bool = False,
     ref_dtype: str = "fp32",
     pack_mxfp8: bool = False,
@@ -2000,6 +2157,9 @@ def gen_matmul_data(
         group_ends=group_ends,
         moe_unaligned=moe_unaligned,
         preserve_fp8_grid=preserve_fp8_grid,
+        align_zero_rows=align_zero_rows,
+        spectral_coupling=spectral_coupling,
+        spectral_rank=spectral_rank,
         compute_ref=compute_ref,
         ref_dtype=ref_dtype,
         pack_mxfp8=pack_mxfp8,
@@ -2137,6 +2297,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     ap.add_argument("--num-experts", type=int, default=None, help="[triplet] Expert count E (0=dense, >0=MoE)")
     ap.add_argument("--weight-layout", default="in_out", choices=["in_out", "out_in"], help="[triplet] W shape [C_in,C_out] vs [C_out,C_in]")
     ap.add_argument("--moe-unaligned", action="store_true", help="[triplet] Force adversarial non-32/64 MoE group lengths")
+    ap.add_argument("--spectral-coupling", type=float, default=None, help="[triplet] Low-rank X-W subspace alignment strength (0..0.95)")
+    ap.add_argument("--spectral-rank", type=int, default=None, help="[triplet] Subspace rank for --spectral-coupling (default: 32)")
     ap.add_argument("--compute-ref", action="store_true", help="[triplet] Also compute FP32/FP64 Fwd/dgrad/wgrad golden reference")
 
     # Core shape & precision
@@ -2325,6 +2487,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         spec["with_moe_groups"] = True
     if args.moe_unaligned:
         spec["moe_unaligned"] = True
+    if args.spectral_coupling is not None:
+        spec["spectral_coupling"] = args.spectral_coupling
+    if args.spectral_rank is not None:
+        spec["spectral_rank"] = args.spectral_rank
     if args.compute_ref:
         spec["compute_ref"] = True
     if args.pack_mxfp8:

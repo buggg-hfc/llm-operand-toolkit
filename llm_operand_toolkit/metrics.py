@@ -191,6 +191,33 @@ def safe_sqnr_metrics(ref: torch.Tensor, approx: torch.Tensor) -> Tuple[float, f
     return sqnr_db, rel_l2, cos_sim
 
 
+def safe_bias_variance_metrics(ref: torch.Tensor, approx: torch.Tensor) -> Dict[str, float]:
+    """Decompose quantization error ``approx - ref`` into additive bias, multiplicative scale drift, and bias energy share."""
+    rf = ref.float()
+    af = approx.float()
+    if rf.numel() == 0:
+        return {"rel_bias": 0.0, "scale_bias_pct": 0.0, "bias_energy_pct": 0.0}
+    scale = max(float(rf.abs().max().item()), float(af.abs().max().item()))
+    if not math.isfinite(scale) or scale == 0.0:
+        return {"rel_bias": 0.0, "scale_bias_pct": 0.0, "bias_energy_pct": 0.0}
+    rn = rf / scale
+    an = af / scale
+    diff = an - rn
+    mean_err = float(diff.mean().item())
+    err_mse = float(diff.pow(2).mean().item())
+    sig_mse = float(rn.pow(2).mean().item())
+    sig_rms = math.sqrt(sig_mse)
+    rel_bias = mean_err / max(sig_rms, 1e-30)
+    bias_energy_pct = (mean_err * mean_err) / max(err_mse, 1e-30) * 100.0 if err_mse > 1e-30 else 0.0
+    dot_ra = float((rn * an).mean().item())
+    scale_bias_pct = ((dot_ra / max(sig_mse, 1e-30)) - 1.0) * 100.0 if sig_mse > 1e-30 else 0.0
+    return {
+        "rel_bias": round(rel_bias, 6),
+        "scale_bias_pct": round(scale_bias_pct, 4),
+        "bias_energy_pct": round(min(max(bias_energy_pct, 0.0), 100.0), 4),
+    }
+
+
 def eval_bf16_metrics(x: torch.Tensor) -> Dict[str, Any]:
     """Evaluate BF16 precision & boundary metrics (FP32 -> BF16 round-trip + subnormal/underflow/overflow)."""
     xf = x.float()
@@ -268,13 +295,46 @@ def compute_e8m0_codes(
     return torch.where(nonzero, codes, torch.zeros_like(codes))
 
 
-def _cast_to_fp8_uint8(scaled: torch.Tensor, fp8_dtype_name: str) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Cast scaled float32 tensor to FP8, returning ``(raw_uint8, dequantized_in_fp8_grid_fp32)``."""
+def _cast_to_fp8_uint8(
+    scaled: torch.Tensor,
+    fp8_dtype_name: str,
+    rounding_mode: str = "rne",
+    sr_seed: int = 0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Cast scaled float32 tensor to FP8 (``rne`` or unbiased stochastic ``sr``), returning ``(raw_uint8, dequant_fp32)``."""
     spec = FP8_SPECS[fp8_dtype_name]
     clamped = scaled.clamp(-spec["max_val"], spec["max_val"])
     torch_dt = getattr(torch, fp8_dtype_name)
-    q = clamped.to(torch_dt)
-    return q.view(torch.uint8), q.float()
+    mode = rounding_mode.lower()
+    if mode == "rne":
+        q = clamped.to(torch_dt)
+        return q.view(torch.uint8), q.float()
+    if mode != "sr":
+        raise ValueError(f"Unsupported rounding_mode '{rounding_mode}'; expected 'rne' or 'sr'.")
+
+    # Exact unbiased FP8 stochastic rounding (normal & subnormal codes): E[q_sr] == clamped
+    q_near = clamped.to(torch_dt)
+    v_near = q_near.float()
+    u_near = q_near.view(torch.uint8)
+    mag = (u_near & 0x7F).to(torch.int16)
+    sgn_bit = u_near & 0x80
+    abs_c = clamped.abs()
+    abs_n = v_near.abs()
+    step_dir = torch.where(abs_c > abs_n, torch.ones_like(mag), torch.where(abs_c < abs_n, -torch.ones_like(mag), torch.zeros_like(mag)))
+    mag_adj = (mag + step_dir).clamp(0, int(spec["max_abs_code"])).to(torch.uint8)
+    u_adj = sgn_bit | mag_adj
+    # Handle crossing zero when abs_c > 0 and v_near == 0 with negative sign
+    zero_neg = (u_near == 0) & (clamped < 0)
+    u_adj = torch.where(zero_neg, torch.full_like(u_adj, 0x81), u_adj)
+    v_adj = u_adj.view(torch_dt).float()
+
+    gap = (v_adj - v_near).abs()
+    prob = torch.where(gap > 0, (clamped - v_near).abs() / gap.clamp_min(1e-30), torch.zeros_like(clamped)).clamp(0.0, 1.0)
+    sr_gen = torch.Generator(device=clamped.device)
+    sr_gen.manual_seed(int(sr_seed) & 0x7FFFFFFF)
+    u_rand = torch.rand(clamped.shape, generator=sr_gen, device=clamped.device, dtype=torch.float32)
+    q_u8 = torch.where(u_rand < prob, u_adj, u_near)
+    return q_u8, q_u8.view(torch_dt).float()
 
 
 def expand_ascend_e8m0_scale(
@@ -322,6 +382,8 @@ def pack_ascend_mxfp8(
     block_size: int = 32,
     scale_rule: str = "ocp_floor",
     group_ends: Optional[List[int]] = None,
+    rounding_mode: str = "rne",
+    sr_seed: int = 0,
 ) -> Dict[str, Any]:
     """Quantize float tensor into Ascend-compatible MXFP8 (payload_uint8, scale_e8m0_uint8, dequantized_fp32)."""
     x_f = x.float().contiguous()
@@ -373,7 +435,9 @@ def pack_ascend_mxfp8(
                 clipped_count += int((scaled_g.abs() > spec["max_val"]).sum().item())
                 active_elems += length * C
 
-                q_u8, q_f = _cast_to_fp8_uint8(scaled_g, fp8_dtype_name)
+                q_u8, q_f = _cast_to_fp8_uint8(
+                    scaled_g, fp8_dtype_name, rounding_mode=rounding_mode, sr_seed=sr_seed + group_id
+                )
                 payload_u8[start:end] = q_u8
                 scale_full = torch.where(
                     bmax.reshape(pairs * 2, C) > 0,
@@ -420,7 +484,7 @@ def pack_ascend_mxfp8(
     scaled = scaled_blk.reshape(padded_shape).narrow(axis, 0, dim_len).contiguous()
     clipped_rate = float((scaled.abs() > spec["max_val"]).float().mean().item())
 
-    q_u8, q_f = _cast_to_fp8_uint8(scaled, fp8_dtype_name)
+    q_u8, q_f = _cast_to_fp8_uint8(scaled, fp8_dtype_name, rounding_mode=rounding_mode, sr_seed=sr_seed)
     scale_full = torch.where(
         bmax > 0,
         torch.exp2(e8m0.float() - 127.0),

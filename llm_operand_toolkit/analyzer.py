@@ -265,11 +265,24 @@ def factorize_tensor(x_active: torch.Tensor, eps: float = 1e-12) -> Dict[str, An
         b_c_norm = b_c / s_c
         Y = X_c / s_c
     else:
-        # 1D tensors (e.g. bias/dbias) or single-active-row slices have no intra-column variance
+        # 1D tensors (e.g. bias/dbias) or single-active-row slices have no intra-column variance,
+        # but preserving their block-32 RMS envelope along C keeps MXFP8 E8M0 scales & SQNR aligned.
         b_c = torch.zeros_like(X_fit)
-        s_c = torch.ones_like(X_fit)
         b_c_norm = torch.zeros_like(X_fit)
-        Y = X_fit
+        if C >= 32:
+            n_full = C // 32
+            blks = X_fit[:, :, : n_full * 32].reshape(E_f, 1, n_full, 32)
+            blk_rms = safe_rms(blks, dim=-1).clamp_min(eps)
+            s_c_full = blk_rms.repeat_interleave(32, dim=-1)
+            if C > n_full * 32:
+                tail_rms = safe_rms(X_fit[:, :, n_full * 32 :], dim=-1, keepdim=True).clamp_min(eps)
+                s_c = torch.cat([s_c_full, tail_rms.expand(E_f, 1, C - n_full * 32)], dim=-1)
+            else:
+                s_c = s_c_full
+            Y = X_fit / s_c
+        else:
+            s_c = torch.ones_like(X_fit)
+            Y = X_fit
     s_r = safe_rms(Y, dim=-1, keepdim=True).clamp_min(eps)
     Z = Y / s_r
 

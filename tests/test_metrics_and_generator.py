@@ -148,7 +148,7 @@ def test_normalize_device_and_1d_bias_and_causal_scores(tmp_path: Path) -> None:
     assert normalize_device("cuda:3") == "cuda:3"
     assert normalize_device("cpu") == "cpu"
 
-    # 1D bias tensor (M_f == 1) must not collapse X_c to 0 or blow up b_c_norm
+    # 1D bias tensor (M_f == 1) preserves block-32 scale envelope without collapsing X_c or blowing up b_c_norm
     bias = torch.randn((256,)) * 0.05 + 0.1
     b_prof = analyze_single_tensor(
         bias,
@@ -156,17 +156,31 @@ def test_normalize_device_and_1d_bias_and_causal_scores(tmp_path: Path) -> None:
     )
     assert b_prof["canonical_shape"] == [256]
     assert max(abs(v) for v in b_prof["generative_model"]["chan_norm_bias_quantiles"]) < 1e-6
-    assert abs(b_prof["generative_model"]["z_stats"]["std"] - 1.0) < 0.25
+    z_st = b_prof["generative_model"]["z_stats"]
+    assert abs(math.hypot(z_st["mean"], z_st["std"]) - 1.0) < 0.15
+    assert z_st["std"] > 0.15
 
+    # Heterogeneous block-32 1D bias (like Qwen k_proj.bias) must match real MXFP8 SQNR closely
+    g_b = torch.Generator().manual_seed(17)
+    bias_het = torch.cat([torch.randn((128,), generator=g_b) * 0.02, torch.randn((128,), generator=g_b) * 2.5])
+    bh_prof = analyze_single_tensor(
+        bias_het,
+        identity={"precision": "fp32", "step": 0, "layer": 0, "rank": 0, "module": "self_attn.k_proj", "operand": "bias", "consumer_role": "forward"},
+    )
     db_path = tmp_path / "bias_profiles.json"
     db_path.write_text(
-        json.dumps({"model_name": "QwenDemo", "detected_scale_rule": "ocp_floor", "aggregated_profiles": {"fp32|step_0000|layer_all|self_attn.k_proj|bias|forward": b_prof}}),
+        json.dumps({"model_name": "QwenDemo", "detected_scale_rule": "ocp_floor", "aggregated_profiles": {"fp32|step_0000|layer_all|self_attn.k_proj|bias|forward": bh_prof}}),
         encoding="utf-8",
     )
     gen = OperandGenerator(str(db_path))
     syn_b = gen.generate(key="self_attn.k_proj", dtype="float32", seed=9)["tensor"]
     assert list(syn_b.shape) == [256]
     assert bool(torch.isfinite(syn_b).all())
+    from llm_operand_toolkit.metrics import eval_mxfp8_axis_metrics
+
+    sq_real_b = eval_mxfp8_axis_metrics(bias_het, axis=0)["sqnr_db"]
+    sq_syn_b = eval_mxfp8_axis_metrics(syn_b, axis=0)["sqnr_db"]
+    assert abs(sq_real_b - sq_syn_b) < 2.0
 
     # Causal attention Scores with -inf and -finfo.max must produce strictly finite JSON-safe profiles
     scores = torch.randn((4, 64, 64))
@@ -320,5 +334,81 @@ def test_gen_data_in_memory_single_and_triplet(tmp_path: Path) -> None:
     assert list(prof_pkg["W"].shape) == [64, 32]
     assert list(prof_pkg["dY"].shape) == [80, 32]
     assert list(prof_pkg["ref"]["Y"].shape) == [80, 32]
+
+
+def test_v31_fp8_grid_sr_and_spectral_coupling(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from llm_operand_toolkit import (
+        compute_spectral_gain,
+        eval_mxfp8_axis_metrics,
+        eval_three_matmul_precision,
+        gen_matmul_data,
+        pack_ascend_mxfp8,
+        safe_bias_variance_metrics,
+    )
+    from llm_operand_toolkit.analyzer import analyze_single_tensor
+    from llm_operand_toolkit.generator import OperandGenerator
+
+    # 1. Exact FP8 stochastic rounding ('sr') must be unbiased compared to 'rne'
+    g = torch.Generator().manual_seed(101)
+    x_sr = torch.full((4096, 32), 0.1333, dtype=torch.float32)  # between FP8 grid points
+    q_rne = pack_ascend_mxfp8(x_sr, axis=-1, rounding_mode="rne")["dequantized"]
+    q_sr = pack_ascend_mxfp8(x_sr, axis=-1, rounding_mode="sr", sr_seed=7)["dequantized"]
+    err_rne = abs(float(q_rne.mean().item()) - 0.1333)
+    err_sr = abs(float(q_sr.mean().item()) - 0.1333)
+    assert err_sr < 0.002 and err_sr < err_rne
+    bv_sr = safe_bias_variance_metrics(x_sr, q_sr)
+    assert abs(bv_sr["rel_bias"]) < 0.02
+
+    # 2. Cliff-safe FP8-grid weight synthesis must preserve ~70 dB BF16 weights without ocp_floor cliff drop
+    w_raw = torch.randn((2, 128, 256), generator=g) * 0.0223
+    g_scale = 2.0 ** (int(torch.floor(torch.log2(w_raw.abs().max())).item()) - 8)
+    q_fp8 = (w_raw / g_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    q_u8 = q_fp8.view(torch.uint8)
+    bad_m = ((q_u8 & 0x78) != 0) & ((q_u8 & 0x07) == 0x07)
+    q_u8 = torch.where(bad_m, q_u8 - 1, q_u8)
+    w_grid = (q_u8.view(torch.float8_e4m3fn).float() * g_scale).to(torch.bfloat16)
+    # Perturb ~12% of small elements by 1 BF16 ULP toward safe interior
+    w_f = w_grid.float()
+    nz = w_f != 0
+    ulp = torch.where(nz, torch.exp2(torch.floor(torch.log2(w_f.abs().clamp_min(1e-12))) - 7), torch.zeros_like(w_f))
+    elig = nz & (ulp <= 2e-4)
+    flip = elig & (torch.rand(w_f.shape, generator=g) < 0.08)
+    val_sgn = torch.sign(w_f)
+    delta = val_sgn * torch.where((q_u8 & 7) == 6, -ulp, ulp)
+    w_real_fp8 = torch.where(flip, w_f + delta, w_f).to(torch.bfloat16)
+
+    w_prof = analyze_single_tensor(
+        w_real_fp8.float(),
+        identity={"precision": "bf16", "step": 30, "layer": 0, "rank": 0, "module": "ffn.experts.down_proj", "operand": "weights", "consumer_role": "forward"},
+    )
+    real_w_sqnr = eval_mxfp8_axis_metrics(w_real_fp8.float(), axis=-1)["sqnr_db"]
+    assert w_prof["fp8_grid_init"]["enabled"] is True and real_w_sqnr > 55.0
+
+    db_p = tmp_path / "fp8_grid_w.json"
+    db_p.write_text(
+        json.dumps({"model_name": "DeepSeek-V4.1", "detected_scale_rule": "ocp_floor", "aggregated_profiles": {"bf16|step_0030|layer_all|ffn.experts.down_proj|weights|forward": w_prof}}),
+        encoding="utf-8",
+    )
+    gen = OperandGenerator(str(db_p))
+    syn_w = gen.generate(key="ffn.experts.down_proj", shape=(2, 128, 256), dtype="bfloat16", seed=13)["tensor"]
+    syn_w_sqnr = eval_mxfp8_axis_metrics(syn_w.float(), axis=-1)["sqnr_db"]
+    assert abs(real_w_sqnr - syn_w_sqnr) < 2.5
+
+    # 3. Subspace spectral coupling boosts Fwd spectral_gain & output SQNR while preserving X and rms(W)
+    pkg_iso = gen_matmul_data(preset="dpsk_wqa_triplet", M=128, C_in=256, C_out=128, dtype="float32", seed=33, spectral_coupling=0.0)
+    pkg_cpl = gen_matmul_data(preset="dpsk_wqa_triplet", M=128, C_in=256, C_out=128, dtype="float32", seed=33, spectral_coupling=0.5, spectral_rank=16)
+    assert torch.equal(pkg_iso["X"], pkg_cpl["X"])
+    rms_w0 = float(pkg_iso["W"].pow(2).mean().sqrt().item())
+    rms_w1 = float(pkg_cpl["W"].pow(2).mean().sqrt().item())
+    assert abs(rms_w0 - rms_w1) / rms_w0 < 0.02
+
+    g_iso = compute_spectral_gain(pkg_iso["X"], pkg_iso["W"], pkg_iso["dY"])
+    g_cpl = compute_spectral_gain(pkg_cpl["X"], pkg_cpl["W"], pkg_cpl["dY"])
+    assert g_cpl["fwd"] > g_iso["fwd"] * 1.35
+
+    ev_cpl = eval_three_matmul_precision(pkg_cpl["X"], pkg_cpl["W"], pkg_cpl["dY"], eval_bf16=False, rounding_mode="sr", sr_seed=5)
+    assert ev_cpl["fwd"]["spectral_gain"] == g_cpl["fwd"]
+    assert "mxfp8_scale_bias_pct" in ev_cpl["fwd"] and "mxfp8_bias_energy_pct" in ev_cpl["fwd"]
 
 

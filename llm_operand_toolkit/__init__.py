@@ -31,7 +31,7 @@ from .universal_stats import METRIC_GLOSSARY, compute_universal_stats
 from .validation_plotter import generate_validation_plots, select_validation_heroes, summarize_validation_fit
 from .visualizer import export_numeric_tables, generate_visualization_suite
 
-__version__ = "3.0.0"
+__version__ = "3.1.0"
 
 _LAZY_EXPORTS = {
     "OperandGenerator": (".generator", "OperandGenerator"),
@@ -41,6 +41,7 @@ _LAZY_EXPORTS = {
     "parse_shape": (".generator", "parse_shape"),
     "run_batch_config": (".generator", "run_batch_config"),
     "classify_2d_outlier_pattern": (".matmul_sim", "classify_2d_outlier_pattern"),
+    "compute_spectral_gain": (".matmul_sim", "compute_spectral_gain"),
     "eval_three_matmul_precision": (".matmul_sim", "eval_three_matmul_precision"),
     "quick_spatial_metrics": (".matmul_sim", "quick_spatial_metrics"),
     "simulate_three_matmul": (".matmul_sim", "simulate_three_matmul"),
@@ -56,6 +57,7 @@ _LAZY_EXPORTS = {
     "fast_quantiles": (".metrics", "fast_quantiles"),
     "normalize_device": (".metrics", "normalize_device"),
     "pack_ascend_mxfp8": (".metrics", "pack_ascend_mxfp8"),
+    "safe_bias_variance_metrics": (".metrics", "safe_bias_variance_metrics"),
     "safe_rms": (".metrics", "safe_rms"),
     "safe_sqnr_metrics": (".metrics", "safe_sqnr_metrics"),
     "sample_empirical_cdf": (".metrics", "sample_empirical_cdf"),
@@ -95,6 +97,7 @@ __all__ = [
     "compare_profile_dbs",
     "compute_cross_slice_persistence",
     "compute_e8m0_codes",
+    "compute_spectral_gain",
     "compute_universal_stats",
     "detect_adapter",
     "detect_column_periodicity",
@@ -124,6 +127,7 @@ __all__ = [
     "quick_spatial_metrics",
     "run_batch_config",
     "run_spatial_analysis",
+    "safe_bias_variance_metrics",
     "safe_rms",
     "safe_sqnr_metrics",
     "sample_empirical_cdf",
